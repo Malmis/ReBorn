@@ -207,3 +207,172 @@ impl Compressor {
         fast_tanh(input * gain * makeup)
     }
 }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ReverbParams {
+    pub enabled: bool,
+    pub size: f32, // 0.0 .. 1.0
+    pub mix: f32,  // 0.0 .. 1.0
+}
+
+impl Default for ReverbParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            size: 0.55,
+            mix: 0.30,
+        }
+    }
+}
+
+/// Compact 4-comb Schroeder hall reverb
+pub struct Reverb {
+    combs: [Vec<f32>; 4],
+    pos: [usize; 4],
+    lp: [f32; 4],
+}
+
+impl Reverb {
+    pub fn new(sample_rate: f32) -> Self {
+        let scale = sample_rate / 44_100.0;
+        let lens = [
+            (1116.0 * scale) as usize,
+            (1188.0 * scale) as usize,
+            (1277.0 * scale) as usize,
+            (1356.0 * scale) as usize,
+        ];
+        Self {
+            combs: [
+                vec![0.0; lens[0].max(16)],
+                vec![0.0; lens[1].max(16)],
+                vec![0.0; lens[2].max(16)],
+                vec![0.0; lens[3].max(16)],
+            ],
+            pos: [0; 4],
+            lp: [0.0; 4],
+        }
+    }
+
+    pub fn process(&mut self, input: f32, params: &ReverbParams) -> f32 {
+        if !params.enabled {
+            return input;
+        }
+        let fb = 0.45 + params.size.clamp(0.0, 1.0) * 0.43;
+        let mut wet = 0.0;
+        for i in 0..4 {
+            let buf = &mut self.combs[i];
+            let p = self.pos[i];
+            let out = buf[p];
+            self.lp[i] = out * 0.72 + self.lp[i] * 0.28;
+            buf[p] = fast_tanh(input + self.lp[i] * fb);
+            self.pos[i] = (p + 1) % buf.len();
+            wet += out;
+        }
+        wet *= 0.32;
+        let m = params.mix.clamp(0.0, 1.0);
+        input * (1.0 - m * 0.4) + wet * m
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ModFxMode {
+    Chorus,
+    Phaser,
+    Bitcrush,
+}
+
+impl Default for ModFxMode {
+    fn default() -> Self {
+        Self::Chorus
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ModFxParams {
+    pub enabled: bool,
+    pub mode: ModFxMode,
+    pub depth: f32, // 0.0 .. 1.0
+    pub rate: f32,  // 0.0 .. 1.0
+}
+
+impl Default for ModFxParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: ModFxMode::Chorus,
+            depth: 0.50,
+            rate: 0.35,
+        }
+    }
+}
+
+/// Multi-mode modulation & lo-fi processor (Chorus / Phaser / Bitcrusher)
+pub struct ModFx {
+    sample_rate: f32,
+    buf: Vec<f32>,
+    write_pos: usize,
+    lfo_phase: f32,
+    ap1: f32,
+    ap2: f32,
+    hold_sample: f32,
+    hold_counter: u32,
+}
+
+impl ModFx {
+    pub fn new(sample_rate: f32) -> Self {
+        let max_len = (sample_rate * 0.06) as usize;
+        Self {
+            sample_rate,
+            buf: vec![0.0; max_len.max(64)],
+            write_pos: 0,
+            lfo_phase: 0.0,
+            ap1: 0.0,
+            ap2: 0.0,
+            hold_sample: 0.0,
+            hold_counter: 0,
+        }
+    }
+
+    pub fn process(&mut self, input: f32, params: &ModFxParams) -> f32 {
+        if !params.enabled {
+            return input;
+        }
+
+        let lfo_hz = 0.25 + params.rate * 5.5;
+        self.lfo_phase = (self.lfo_phase + lfo_hz / self.sample_rate) % 1.0;
+        let lfo = (self.lfo_phase * 2.0 * PI).sin();
+
+        match params.mode {
+            ModFxMode::Chorus => {
+                let len = self.buf.len();
+                self.buf[self.write_pos] = input;
+                let base_delay = self.sample_rate * 0.015;
+                let mod_delay = base_delay + lfo * (self.sample_rate * 0.008 * params.depth);
+                let d = mod_delay.clamp(2.0, (len - 2) as f32) as usize;
+                let read_pos = (self.write_pos + len - d) % len;
+                let wet = self.buf[read_pos];
+                self.write_pos = (self.write_pos + 1) % len;
+                input * 0.72 + wet * (0.55 * params.depth)
+            }
+            ModFxMode::Phaser => {
+                let a = (0.15 + (0.5 + 0.5 * lfo) * 0.65 * params.depth).clamp(0.05, 0.9);
+                let y1 = -a * input + self.ap1;
+                self.ap1 = input + a * y1;
+                let y2 = -a * y1 + self.ap2;
+                self.ap2 = y1 + a * y2;
+                fast_tanh(input * 0.7 + y2 * (0.65 * params.depth))
+            }
+            ModFxMode::Bitcrush => {
+                // Rate controls sample-rate reduction, Depth controls bit-depth quantization
+                let downsample = (1.0 + params.rate * 18.0) as u32;
+                self.hold_counter += 1;
+                if self.hold_counter >= downsample {
+                    self.hold_counter = 0;
+                    let steps = 2.0_f32.powf(2.5 + (1.0 - params.depth) * 10.0);
+                    self.hold_sample = (input * steps).round() / steps;
+                }
+                self.hold_sample
+            }
+        }
+    }
+}

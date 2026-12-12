@@ -3,6 +3,41 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum SynthModel {
+    Tb303,
+    Sh101,
+    Minimoog,
+    Juno106,
+    FmDx,
+}
+
+impl Default for SynthModel {
+    fn default() -> Self {
+        Self::Tb303
+    }
+}
+
+impl SynthModel {
+    pub const ALL: [SynthModel; 5] = [
+        SynthModel::Tb303,
+        SynthModel::Sh101,
+        SynthModel::Minimoog,
+        SynthModel::Juno106,
+        SynthModel::FmDx,
+    ];
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            SynthModel::Tb303 => "TB-303",
+            SynthModel::Sh101 => "SH-101",
+            SynthModel::Minimoog => "MINIMOOG",
+            SynthModel::Juno106 => "JUNO-106",
+            SynthModel::FmDx => "FM-DX",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Waveform {
     Saw,
     Square,
@@ -10,6 +45,8 @@ pub enum Waveform {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Tb303Params {
+    #[serde(default)]
+    pub model: SynthModel,
     pub waveform: Waveform,
     pub tuning: f32,    // -12.0 .. +12.0 semitones
     pub cutoff: f32,    // 0.0 .. 1.0
@@ -28,6 +65,7 @@ pub struct Tb303Params {
 impl Default for Tb303Params {
     fn default() -> Self {
         Self {
+            model: SynthModel::Tb303,
             waveform: Waveform::Saw,
             tuning: 0.0,
             cutoff: 0.38,
@@ -48,6 +86,10 @@ impl Default for Tb303Params {
 pub struct Tb303 {
     sample_rate: f32,
     phase: f32,
+    phase2: f32,
+    phase3: f32,
+    sub_phase: f32,
+    lfo_phase: f32,
     current_midi: f32,
     target_midi: f32,
     slide_active: bool,
@@ -75,6 +117,10 @@ impl Tb303 {
         Self {
             sample_rate,
             phase: 0.0,
+            phase2: 0.0,
+            phase3: 0.0,
+            sub_phase: 0.0,
+            lfo_phase: 0.0,
             current_midi: 36.0,
             target_midi: 36.0,
             slide_active: false,
@@ -115,7 +161,7 @@ impl Tb303 {
     }
 
     pub fn process(&mut self, params: &Tb303Params) -> f32 {
-        // Portamento / slide (~60ms time constant)
+        // Portamento / slide (~45ms time constant)
         if self.slide_active {
             let slide_coeff = (-1.0 / (0.045 * self.sample_rate)).exp();
             self.current_midi =
@@ -125,26 +171,14 @@ impl Tb303 {
         }
 
         let freq = midi_to_freq(self.current_midi + params.tuning);
-        let phase_inc = freq / self.sample_rate;
-        self.phase += phase_inc;
-        if self.phase >= 1.0 {
-            self.phase -= 1.0;
-        }
+        let dt = 1.0 / self.sample_rate;
 
-        // Oscillator (Saw or Square)
-        let osc = match params.waveform {
-            Waveform::Saw => 2.0 * self.phase - 1.0,
-            Waveform::Square => {
-                if self.phase < 0.5 {
-                    0.85
-                } else {
-                    -0.85
-                }
-            }
-        };
+        self.phase = (self.phase + freq * dt) % 1.0;
+        self.sub_phase = (self.sub_phase + (freq * 0.5) * dt) % 1.0;
+        self.lfo_phase = (self.lfo_phase + 2.6 * dt) % 1.0;
 
         // Envelopes
-        let decay_time = 0.03 + params.decay * params.decay * 1.2;
+        let decay_time = 0.03 + params.decay * params.decay * 1.25;
         let filt_decay_coeff = (-1.0 / (decay_time * self.sample_rate)).exp();
         self.filt_env *= filt_decay_coeff;
 
@@ -152,59 +186,145 @@ impl Tb303 {
         self.accent_env *= accent_decay_coeff;
 
         if self.gate_open {
-            let amp_decay = (-1.0 / (0.65 * self.sample_rate)).exp();
+            let amp_decay = (-1.0 / (0.70 * self.sample_rate)).exp();
             self.amp_env *= amp_decay;
         } else {
-            let amp_release = (-1.0 / (0.015 * self.sample_rate)).exp();
+            let amp_release = (-1.0 / (0.018 * self.sample_rate)).exp();
             self.amp_env *= amp_release;
         }
 
-        // Filter cutoff calculation
-        let base_cutoff_hz = 40.0 * (400.0_f32).powf(params.cutoff);
-        let env_amount = params.env_mod * 4500.0
-            + if self.accent_active {
-                params.accent * self.accent_env * 3200.0
+        // Oscillator stage per selected synth model
+        let osc = match params.model {
+            SynthModel::Tb303 => match params.waveform {
+                Waveform::Saw => 2.0 * self.phase - 1.0,
+                Waveform::Square => {
+                    if self.phase < 0.5 { 0.85 } else { -0.85 }
+                }
+            },
+            // SH-101: Saw/PWM + -1 octave Sub-Oscillator
+            SynthModel::Sh101 => {
+                let pwm = 0.5 + 0.28 * (self.lfo_phase * 2.0 * PI).sin();
+                let main_osc = match params.waveform {
+                    Waveform::Saw => 2.0 * self.phase - 1.0,
+                    Waveform::Square => {
+                        if self.phase < pwm { 0.85 } else { -0.85 }
+                    }
+                };
+                let sub = if self.sub_phase < 0.5 { 0.55 } else { -0.55 };
+                main_osc * 0.72 + sub * 0.48
+            }
+            // Minimoog: 3 fat detuned oscillators (main + detuned +5/-5 cents + -1 oct sub)
+            SynthModel::Minimoog => {
+                self.phase2 = (self.phase2 + (freq * 1.0045) * dt) % 1.0;
+                self.phase3 = (self.phase3 + (freq * 0.9955) * dt) % 1.0;
+                let (o1, o2, o3) = match params.waveform {
+                    Waveform::Saw => (
+                        2.0 * self.phase - 1.0,
+                        2.0 * self.phase2 - 1.0,
+                        2.0 * self.phase3 - 1.0,
+                    ),
+                    Waveform::Square => (
+                        if self.phase < 0.5 { 0.8 } else { -0.8 },
+                        if self.phase2 < 0.5 { 0.8 } else { -0.8 },
+                        if self.sub_phase < 0.5 { 0.8 } else { -0.8 },
+                    ),
+                };
+                (o1 + o2 + o3) * 0.42 + (if self.sub_phase < 0.5 { 0.35 } else { -0.35 })
+            }
+            // Juno-106: Classic house/techno minor-triad chord stab + warm chorus shimmer
+            SynthModel::Juno106 => {
+                // Root + minor 3rd (+3 semitones) + 5th (+7 semitones) with slight chorus detune
+                let f2 = freq * 2.0_f32.powf(3.0 / 12.0) * (1.0 + 0.002 * (self.lfo_phase * 2.0 * PI).sin());
+                let f3 = freq * 2.0_f32.powf(7.0 / 12.0) * (1.0 - 0.002 * (self.lfo_phase * 2.0 * PI).sin());
+                self.phase2 = (self.phase2 + f2 * dt) % 1.0;
+                self.phase3 = (self.phase3 + f3 * dt) % 1.0;
+                let (o1, o2, o3) = match params.waveform {
+                    Waveform::Saw => (
+                        2.0 * self.phase - 1.0,
+                        2.0 * self.phase2 - 1.0,
+                        2.0 * self.phase3 - 1.0,
+                    ),
+                    Waveform::Square => (
+                        if self.phase < 0.42 { 0.8 } else { -0.8 },
+                        if self.phase2 < 0.50 { 0.8 } else { -0.8 },
+                        if self.phase3 < 0.58 { 0.8 } else { -0.8 },
+                    ),
+                };
+                o1 * 0.45 + o2 * 0.32 + o3 * 0.32
+            }
+            // FM-DX: 2-Operator FM synthesis (Saw = 2:1 rave bass, Square = 3.5:1 metallic bell)
+            SynthModel::FmDx => {
+                let ratio = match params.waveform {
+                    Waveform::Saw => 2.0,
+                    Waveform::Square => 3.5,
+                };
+                self.phase2 = (self.phase2 + (freq * ratio) * dt) % 1.0;
+                let mod_index = (params.cutoff * 3.0 + self.filt_env * params.env_mod * 6.0)
+                    * (1.0 + params.resonance * 1.2);
+                let modulator = (self.phase2 * 2.0 * PI).sin() * mod_index;
+                (self.phase * 2.0 * PI + modulator).sin() * 1.15
+            }
+        };
+
+        // Filter stage (FM-DX bypasses heavy ladder darkening unless cutoff is low)
+        let filtered = if params.model == SynthModel::FmDx {
+            let fm_cut = (400.0 + params.cutoff * 9000.0).clamp(200.0, self.sample_rate * 0.42);
+            let g = (PI * fm_cut / self.sample_rate).tan().min(0.85);
+            let g_norm = g / (1.0 + g);
+            let v1 = (osc - self.s1) * g_norm;
+            self.s1 += v1;
+            let y1 = self.s1;
+            self.s1 += v1;
+            y1
+        } else {
+            let base_cutoff_hz = 40.0 * (400.0_f32).powf(params.cutoff);
+            let env_amount = params.env_mod * 4500.0
+                + if self.accent_active {
+                    params.accent * self.accent_env * 3200.0
+                } else {
+                    0.0
+                };
+            let cutoff_hz = (base_cutoff_hz + self.filt_env * env_amount)
+                .clamp(30.0, self.sample_rate * 0.42);
+
+            let g = (PI * cutoff_hz / self.sample_rate).tan().min(0.85);
+            let g_norm = g / (1.0 + g);
+
+            let res_boost = if self.accent_active {
+                params.accent * 0.12
             } else {
                 0.0
             };
-        let cutoff_hz = (base_cutoff_hz + self.filt_env * env_amount)
-            .clamp(30.0, self.sample_rate * 0.42);
+            let k = ((params.resonance + res_boost).clamp(0.0, 1.0)) * 3.85;
 
-        // 4-pole diode/ladder-style resonant lowpass
-        let g = (PI * cutoff_hz / self.sample_rate).tan().min(0.85);
-        let g_norm = g / (1.0 + g);
+            let input = osc - k * fast_tanh(self.s4 * 1.1);
+            let v1 = (input - self.s1) * g_norm;
+            self.s1 += v1;
+            let y1 = self.s1;
+            self.s1 += v1;
 
-        let res_boost = if self.accent_active {
-            params.accent * 0.12
-        } else {
-            0.0
+            let v2 = (y1 - self.s2) * g_norm;
+            self.s2 += v2;
+            let y2 = self.s2;
+            self.s2 += v2;
+
+            let v3 = (y2 - self.s3) * g_norm;
+            self.s3 += v3;
+            let y3 = self.s3;
+            self.s3 += v3;
+
+            let v4 = (y3 - self.s4) * g_norm;
+            self.s4 += v4;
+            let y4 = self.s4;
+            self.s4 += v4;
+
+            y4
         };
-        let k = ((params.resonance + res_boost).clamp(0.0, 1.0)) * 3.85;
-
-        let input = osc - k * fast_tanh(self.s4 * 1.1);
-        let v1 = (input - self.s1) * g_norm;
-        self.s1 += v1;
-        let y1 = self.s1;
-        self.s1 += v1;
-
-        let v2 = (y1 - self.s2) * g_norm;
-        self.s2 += v2;
-        let y2 = self.s2;
-        self.s2 += v2;
-
-        let v3 = (y2 - self.s3) * g_norm;
-        self.s3 += v3;
-        let y3 = self.s3;
-        self.s3 += v3;
-
-        let v4 = (y3 - self.s4) * g_norm;
-        self.s4 += v4;
-        let y4 = self.s4;
-        self.s4 += v4;
 
         // VCA with accent boost
         let accent_gain = 1.0 + params.accent * self.accent_env * 0.85;
-        let raw_out = fast_tanh(y4 * 1.6) * self.amp_env * accent_gain;
+        let drive = if params.model == SynthModel::Minimoog { 1.9 } else { 1.6 };
+        let raw_out = fast_tanh(filtered * drive) * self.amp_env * accent_gain;
 
         // Subtle DC-blocking HPF (~25 Hz)
         let hp_coeff = 0.996;

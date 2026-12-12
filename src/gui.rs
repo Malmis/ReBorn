@@ -1,7 +1,7 @@
 use crate::audio::{RackParams, SharedAudio};
-use crate::dsp::drums::{DrumParams, DRUM_NAMES, NUM_DRUM_VOICES};
-use crate::dsp::effects::PcfMode;
-use crate::dsp::tb303::{Tb303Params, Waveform};
+use crate::dsp::drums::{DrumModel, DrumParams, DRUM_NAMES, NUM_DRUM_VOICES};
+use crate::dsp::effects::{ModFxMode, PcfMode};
+use crate::dsp::tb303::{SynthModel, Tb303Params, Waveform};
 use crate::knob::{led_display, rotary_knob, vertical_fader};
 use crate::midi::MidiManager;
 use crate::rbs::{load_song, save_song};
@@ -988,6 +988,123 @@ impl eframe::App for RebornApp {
                             p.rect_filled(r, 1.0, col);
                         }
                     });
+
+                    ui.add_space(8.0);
+
+                    // --- REVERB SECTION ---
+                    Frame::none()
+                        .fill(HEADER_BLUE)
+                        .rounding(Rounding::same(2.0))
+                        .inner_margin(Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let led_col = if self.params.reverb.enabled {
+                                    Color32::from_rgb(245, 55, 45)
+                                } else {
+                                    Color32::from_rgb(70, 30, 30)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new("")
+                                            .min_size(Vec2::new(16.0, 10.0))
+                                            .fill(led_col),
+                                    )
+                                    .on_hover_text("Slå på/av Hall Reverb")
+                                    .clicked()
+                                {
+                                    self.params.reverb.enabled = !self.params.reverb.enabled;
+                                }
+                                ui.label(RichText::new("REVERB").strong().size(10.5).color(Color32::WHITE));
+                            });
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        rotary_knob(
+                            ui,
+                            &mut self.params.reverb.size,
+                            0.0..=1.0,
+                            0.55,
+                            "SIZE",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            30.0,
+                        );
+                        ui.add_space(16.0);
+                        rotary_knob(
+                            ui,
+                            &mut self.params.reverb.mix,
+                            0.0..=1.0,
+                            0.30,
+                            "MIX",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            30.0,
+                        );
+                    });
+
+                    ui.add_space(8.0);
+
+                    // --- MOD FX SECTION (Chorus / Phaser / Bitcrush) ---
+                    Frame::none()
+                        .fill(HEADER_BLUE)
+                        .rounding(Rounding::same(2.0))
+                        .inner_margin(Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let led_col = if self.params.mod_fx.enabled {
+                                    Color32::from_rgb(245, 55, 45)
+                                } else {
+                                    Color32::from_rgb(70, 30, 30)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new("")
+                                            .min_size(Vec2::new(16.0, 10.0))
+                                            .fill(led_col),
+                                    )
+                                    .on_hover_text("Slå på/av Chorus / Phaser / Bitcrusher")
+                                    .clicked()
+                                {
+                                    self.params.mod_fx.enabled = !self.params.mod_fx.enabled;
+                                }
+                                ui.label(RichText::new("MOD FX").strong().size(10.5).color(Color32::WHITE));
+                            });
+                        });
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.selectable_value(&mut self.params.mod_fx.mode, ModFxMode::Chorus, "CHOR");
+                        ui.selectable_value(&mut self.params.mod_fx.mode, ModFxMode::Phaser, "PHAS");
+                        ui.selectable_value(&mut self.params.mod_fx.mode, ModFxMode::Bitcrush, "CRUSH");
+                    });
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        rotary_knob(
+                            ui,
+                            &mut self.params.mod_fx.depth,
+                            0.0..=1.0,
+                            0.50,
+                            "DEPTH",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            30.0,
+                        );
+                        ui.add_space(16.0);
+                        rotary_knob(
+                            ui,
+                            &mut self.params.mod_fx.rate,
+                            0.0..=1.0,
+                            0.35,
+                            "RATE",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            30.0,
+                        );
+                    });
                 });
             });
 
@@ -1059,10 +1176,11 @@ impl eframe::App for RebornApp {
                     });
                     ui.add_space(4.0);
 
-                    // 3. TR-808
-                    ui.push_id("unit_tr808", |ui| {
-                        if let Some(p) = draw_tr808_rack_unit(
+                    // 3. Drum Unit #1 (Default TR-808, switchable to 808/909/606/707/CR-78)
+                    ui.push_id("unit_drum_1", |ui| {
+                        if let Some(p) = draw_drum_rack_unit(
                             ui,
+                            "drum_slot_1",
                             faceplate_w,
                             unit_pats[2],
                             &mut self.params.tr808,
@@ -1078,10 +1196,11 @@ impl eframe::App for RebornApp {
                     });
                     ui.add_space(4.0);
 
-                    // 4. TR-909
-                    ui.push_id("unit_tr909", |ui| {
-                        if let Some(p) = draw_tr909_rack_unit(
+                    // 4. Drum Unit #2 (Default TR-909, switchable to 808/909/606/707/CR-78)
+                    ui.push_id("unit_drum_2", |ui| {
+                        if let Some(p) = draw_drum_rack_unit(
                             ui,
+                            "drum_slot_2",
                             faceplate_w,
                             unit_pats[3],
                             &mut self.params.tr909,
@@ -1373,7 +1492,7 @@ fn draw_unit_mix_strip(
 #[allow(clippy::too_many_arguments)]
 fn draw_tb303_rack_unit(
     ui: &mut Ui,
-    title: &str,
+    slot_id: &str,
     faceplate_w: f32,
     active_pat: usize,
     params: &mut Tb303Params,
@@ -1386,28 +1505,69 @@ fn draw_tb303_rack_unit(
     let mut clicked_pat = None;
     let step_w = ((faceplate_w - 15.0 * 3.0 - 4.0) / 16.0).clamp(36.0, 76.0);
 
+    // Authentic hardware faceplate theme per synth model
+    let (bg_col, border_col, ink_col, sub_ink, knob_cap) = match params.model {
+        SynthModel::Tb303 => (
+            SILVER_303,
+            Color32::from_rgb(70, 74, 82),
+            INK_DARK,
+            Color32::from_rgb(60, 64, 70),
+            KNOB_DARK,
+        ),
+        SynthModel::Sh101 => (
+            Color32::from_rgb(174, 184, 198),
+            Color32::from_rgb(56, 76, 104),
+            INK_DARK,
+            Color32::from_rgb(45, 58, 76),
+            Color32::from_rgb(38, 46, 58),
+        ),
+        SynthModel::Minimoog => (
+            Color32::from_rgb(48, 38, 32),
+            Color32::from_rgb(122, 86, 56),
+            INK_CREAM,
+            Color32::from_rgb(200, 175, 145),
+            Color32::from_rgb(26, 26, 30),
+        ),
+        SynthModel::Juno106 => (
+            Color32::from_rgb(50, 58, 72),
+            Color32::from_rgb(66, 118, 178),
+            Color32::from_rgb(235, 240, 248),
+            Color32::from_rgb(165, 190, 220),
+            Color32::from_rgb(34, 40, 50),
+        ),
+        SynthModel::FmDx => (
+            Color32::from_rgb(38, 46, 48),
+            Color32::from_rgb(56, 152, 138),
+            Color32::from_rgb(210, 242, 232),
+            Color32::from_rgb(130, 195, 180),
+            Color32::from_rgb(30, 42, 44),
+        ),
+    };
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         clicked_pat = draw_unit_pattern_strip(ui, active_pat);
 
-        // Silver TB-303 Main Faceplate
         Frame::none()
-            .fill(SILVER_303)
-            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(70, 74, 82)))
+            .fill(bg_col)
+            .stroke(Stroke::new(1.5_f32, border_col))
             .inner_margin(Margin::symmetric(8.0, 6.0))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(faceplate_w);
 
-                    // Top Row: Title, Waveform, 6 knobs evenly spaced, Copy/Paste
+                    // Top Row: Model Selector Dropdown, Waveform, 6 knobs evenly spaced, Copy/Paste
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(title).strong().size(13.0).color(INK_DARK));
-                            ui.label(
-                                RichText::new("WAVEFORM")
-                                    .size(8.5)
-                                    .color(Color32::from_rgb(60, 64, 70)),
-                            );
+                            egui::ComboBox::from_id_salt(format!("{slot_id}_model"))
+                                .selected_text(RichText::new(params.model.name()).strong().size(11.0))
+                                .width(88.0)
+                                .show_ui(ui, |ui| {
+                                    for m in SynthModel::ALL {
+                                        ui.selectable_value(&mut params.model, m, m.name());
+                                    }
+                                });
+                            ui.label(RichText::new("WAVEFORM").size(8.5).color(sub_ink));
                             ui.horizontal(|ui| {
                                 let saw_on = params.waveform == Waveform::Saw;
                                 if ui
@@ -1443,19 +1603,19 @@ fn draw_tb303_rack_unit(
                             });
                         });
 
-                        let knob_gap = ((faceplate_w - 490.0) / 7.0).clamp(6.0, 38.0);
+                        let knob_gap = ((faceplate_w - 510.0) / 7.0).clamp(6.0, 36.0);
                         ui.add_space(knob_gap);
-                        rotary_knob(ui, &mut params.tuning, -12.0..=12.0, 0.0, "TUNE", KNOB_DARK, INK_DARK, 30.0);
+                        rotary_knob(ui, &mut params.tuning, -12.0..=12.0, 0.0, "TUNE", knob_cap, ink_col, 30.0);
                         ui.add_space(knob_gap);
-                        rotary_knob(ui, &mut params.cutoff, 0.0..=1.0, 0.38, "CUTOFF", KNOB_DARK, INK_DARK, 30.0);
+                        rotary_knob(ui, &mut params.cutoff, 0.0..=1.0, 0.38, "CUTOFF", knob_cap, ink_col, 30.0);
                         ui.add_space(knob_gap);
-                        rotary_knob(ui, &mut params.resonance, 0.0..=1.0, 0.65, "RESO", KNOB_DARK, INK_DARK, 30.0);
+                        rotary_knob(ui, &mut params.resonance, 0.0..=1.0, 0.65, "RESO", knob_cap, ink_col, 30.0);
                         ui.add_space(knob_gap);
-                        rotary_knob(ui, &mut params.env_mod, 0.0..=1.0, 0.62, "ENV.MOD", KNOB_DARK, INK_DARK, 30.0);
+                        rotary_knob(ui, &mut params.env_mod, 0.0..=1.0, 0.62, "ENV.MOD", knob_cap, ink_col, 30.0);
                         ui.add_space(knob_gap);
-                        rotary_knob(ui, &mut params.decay, 0.0..=1.0, 0.45, "DECAY", KNOB_DARK, INK_DARK, 30.0);
+                        rotary_knob(ui, &mut params.decay, 0.0..=1.0, 0.45, "DECAY", knob_cap, ink_col, 30.0);
                         ui.add_space(knob_gap);
-                        rotary_knob(ui, &mut params.accent, 0.0..=1.0, 0.70, "ACCENT", KNOB_DARK, INK_DARK, 30.0);
+                        rotary_knob(ui, &mut params.accent, 0.0..=1.0, 0.70, "ACCENT", knob_cap, ink_col, 30.0);
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                             if ui
@@ -1464,12 +1624,12 @@ fn draw_tb303_rack_unit(
                             {
                                 if let Some(c) = clipboard {
                                     *steps = *c;
-                                    *status_text = Some((format!("Klistrade in i {title}"), false));
+                                    *status_text = Some((format!("Klistrade in i {}", params.model.name()), false));
                                 }
                             }
                             if ui.small_button("Copy").clicked() {
                                 *clipboard = Some(*steps);
-                                *status_text = Some((format!("Kopierade {title}"), false));
+                                *status_text = Some((format!("Kopierade {}", params.model.name()), false));
                             }
                         });
                     });
@@ -1628,8 +1788,9 @@ fn draw_tb303_rack_unit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_tr808_rack_unit(
+fn draw_drum_rack_unit(
     ui: &mut Ui,
+    slot_id: &str,
     faceplate_w: f32,
     active_pat: usize,
     params: &mut DrumParams,
@@ -1643,249 +1804,75 @@ fn draw_tr808_rack_unit(
     let mut clicked_pat = None;
     let step_w = ((faceplate_w - 15.0 * 3.0 - 4.0) / 16.0).clamp(36.0, 76.0);
 
+    // Authentic hardware theme per selected drum model
+    let (bg_col, border_col, ink_col, knob_cap, is_808_colors) = match params.model {
+        DrumModel::Tr808 => (
+            CHARCOAL_808,
+            Color32::from_rgb(78, 70, 62),
+            INK_CREAM,
+            KNOB_RED_808,
+            true,
+        ),
+        DrumModel::Tr909 => (
+            GREY_909,
+            Color32::from_rgb(90, 88, 82),
+            INK_DARK,
+            KNOB_DARK,
+            false,
+        ),
+        DrumModel::Tr606 => (
+            Color32::from_rgb(84, 88, 96),
+            Color32::from_rgb(160, 166, 176),
+            Color32::from_rgb(235, 238, 244),
+            Color32::from_rgb(220, 110, 35),
+            false,
+        ),
+        DrumModel::Tr707 => (
+            Color32::from_rgb(208, 214, 222),
+            Color32::from_rgb(66, 98, 138),
+            INK_DARK,
+            Color32::from_rgb(40, 64, 96),
+            false,
+        ),
+        DrumModel::Cr78 => (
+            Color32::from_rgb(72, 54, 42),
+            Color32::from_rgb(155, 118, 82),
+            INK_CREAM,
+            Color32::from_rgb(175, 138, 88),
+            false,
+        ),
+    };
+
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
         clicked_pat = draw_unit_pattern_strip(ui, active_pat);
 
-        // Dark Charcoal TR-808 Faceplate
         Frame::none()
-            .fill(CHARCOAL_808)
-            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(78, 70, 62)))
+            .fill(bg_col)
+            .stroke(Stroke::new(1.5_f32, border_col))
             .inner_margin(Margin::symmetric(8.0, 6.0))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(faceplate_w);
 
-                    // Top Row: TR-808 title + 8 iconic RED-capped level knobs + Copy/Paste
+                    // Top Row: Drum Model Selector Dropdown + 8 level knobs + Copy/Paste
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("TR-808")
-                                    .strong()
-                                    .size(14.0)
-                                    .color(Color32::from_rgb(240, 125, 40)),
-                            );
-                            ui.label(
-                                RichText::new("RHYTHM\nCOMPOSER")
-                                    .size(8.5)
-                                    .color(INK_CREAM),
-                            );
-                        });
-                        let knob_gap = ((faceplate_w - 500.0) / 9.0).clamp(4.0, 28.0);
-                        for v in 0..NUM_DRUM_VOICES {
-                            ui.add_space(knob_gap);
-                            rotary_knob(
-                                ui,
-                                &mut params.voice_levels[v],
-                                0.0..=1.2,
-                                0.8,
-                                DRUM_NAMES[v],
-                                KNOB_RED_808,
-                                INK_CREAM,
-                                26.0,
-                            );
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            if ui
-                                .add_enabled(clipboard.is_some(), egui::Button::new("Paste").small())
-                                .clicked()
-                            {
-                                if let Some(c) = clipboard {
-                                    *pattern = c.clone();
-                                    *status_text = Some(("Klistrade in i TR-808".to_string(), false));
-                                }
-                            }
-                            if ui.small_button("Copy").clicked() {
-                                *clipboard = Some(pattern.clone());
-                                *status_text = Some(("Kopierade TR-808".to_string(), false));
-                            }
-                        });
-                    });
-
-                    ui.add_space(4.0);
-
-                    // Voice selector row (classic cream/beige 808 instrument labels, clean ASCII)
-                    let voice_w = ((faceplate_w - 8.0 * 4.0) / 9.0).clamp(48.0, 96.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for v in 0..NUM_DRUM_VOICES {
-                            let is_sel = *selected_voice == v;
-                            let has_hits = pattern.steps[v].iter().any(|&b| b);
-                            let bg = if is_sel {
-                                Color32::from_rgb(245, 195, 55)
-                            } else if has_hits {
-                                Color32::from_rgb(225, 218, 196)
-                            } else {
-                                Color32::from_rgb(150, 145, 134)
-                            };
-                            let label = if has_hits {
-                                format!("* {}", DRUM_NAMES[v])
-                            } else {
-                                DRUM_NAMES[v].to_string()
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(label).strong().size(10.0).color(INK_DARK),
-                                    )
-                                    .min_size(Vec2::new(voice_w, 18.0))
-                                    .fill(bg),
-                                )
-                                .clicked()
-                            {
-                                *selected_voice = v;
-                            }
-                        }
-                        let acc_sel = *selected_voice == NUM_DRUM_VOICES;
-                        let acc_hits = pattern.accent.iter().any(|&b| b);
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new(if acc_hits { "* ACC" } else { "ACC" })
-                                        .strong()
-                                        .size(10.0)
-                                        .color(INK_DARK),
-                                )
-                                .min_size(Vec2::new(voice_w, 18.0))
-                                .fill(if acc_sel {
-                                    Color32::from_rgb(245, 195, 55)
-                                } else {
-                                    Color32::from_rgb(175, 170, 158)
-                                }),
-                            )
-                            .clicked()
-                        {
-                            *selected_voice = NUM_DRUM_VOICES;
-                        }
-                    });
-
-                    ui.add_space(4.0);
-
-                    // Iconic 16-step 4-color TR-808 trigger buttons stretched cleanly across faceplate
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
-                        for s in 0..NUM_STEPS {
-                            let active = if *selected_voice < NUM_DRUM_VOICES {
-                                pattern.steps[*selected_voice][s]
-                            } else {
-                                pattern.accent[s]
-                            };
-                            let is_now = playing && s == current_step;
-
-                            let base_col = match s / 4 {
-                                0 => Color32::from_rgb(228, 68, 36),
-                                1 => Color32::from_rgb(238, 138, 36),
-                                2 => Color32::from_rgb(240, 208, 56),
-                                _ => Color32::from_rgb(236, 232, 220),
-                            };
-
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                let (led_r, _) = ui.allocate_exact_size(
-                                    Vec2::new(step_w, 7.0),
-                                    egui::Sense::hover(),
-                                );
-                                let led_col = if is_now {
-                                    Color32::from_rgb(255, 245, 90)
-                                } else if active {
-                                    Color32::from_rgb(255, 42, 32)
-                                } else {
-                                    Color32::from_rgb(60, 24, 22)
-                                };
-                                ui.painter().circle_filled(led_r.center(), 3.0, led_col);
-
-                                let btn_col = if active {
-                                    base_col
-                                } else {
-                                    Color32::from_rgb(
-                                        base_col.r() / 2 + 25,
-                                        base_col.g() / 2 + 25,
-                                        base_col.b() / 2 + 25,
-                                    )
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(format!("{:02}", s + 1))
-                                                .size(9.5)
-                                                .color(INK_DARK),
-                                        )
-                                        .min_size(Vec2::new(step_w, 26.0))
-                                        .fill(btn_col),
-                                    )
-                                    .clicked()
-                                {
-                                    if *selected_voice < NUM_DRUM_VOICES {
-                                        pattern.steps[*selected_voice][s] = !active;
-                                    } else {
-                                        pattern.accent[s] = !active;
+                            egui::ComboBox::from_id_salt(format!("{slot_id}_model"))
+                                .selected_text(RichText::new(params.model.name()).strong().size(11.0))
+                                .width(84.0)
+                                .show_ui(ui, |ui| {
+                                    for m in DrumModel::ALL {
+                                        ui.selectable_value(&mut params.model, m, m.name());
                                     }
-                                }
-                            });
-                        }
-                    });
-                });
-            });
-
-        draw_unit_mix_strip(
-            ui,
-            &mut params.volume,
-            &mut params.mute,
-            &mut params.solo,
-            &mut params.dist_send,
-            &mut params.pcf_send,
-            &mut params.delay_send,
-        );
-    });
-
-    clicked_pat
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_tr909_rack_unit(
-    ui: &mut Ui,
-    faceplate_w: f32,
-    active_pat: usize,
-    params: &mut DrumParams,
-    pattern: &mut DrumPattern,
-    selected_voice: &mut usize,
-    clipboard: &mut Option<DrumPattern>,
-    status_text: &mut Option<(String, bool)>,
-    current_step: usize,
-    playing: bool,
-) -> Option<usize> {
-    let mut clicked_pat = None;
-    let step_w = ((faceplate_w - 15.0 * 3.0 - 4.0) / 16.0).clamp(36.0, 76.0);
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        clicked_pat = draw_unit_pattern_strip(ui, active_pat);
-
-        // Warm Light-Grey TR-909 Faceplate
-        Frame::none()
-            .fill(GREY_909)
-            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(90, 88, 82)))
-            .inner_margin(Margin::symmetric(8.0, 6.0))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(faceplate_w);
-
-                    // Top Row: TR-909 title + 8 dark-grey level knobs + Copy/Paste
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("TR-909")
-                                    .strong()
-                                    .size(14.0)
-                                    .color(Color32::from_rgb(205, 85, 30)),
-                            );
+                                });
                             ui.label(
                                 RichText::new("RHYTHM\nCOMPOSER")
-                                    .size(8.5)
-                                    .color(INK_DARK),
+                                    .size(8.0)
+                                    .color(ink_col),
                             );
                         });
-                        let knob_gap = ((faceplate_w - 500.0) / 9.0).clamp(4.0, 28.0);
+                        let knob_gap = ((faceplate_w - 520.0) / 9.0).clamp(4.0, 26.0);
                         for v in 0..NUM_DRUM_VOICES {
                             ui.add_space(knob_gap);
                             rotary_knob(
@@ -1894,8 +1881,8 @@ fn draw_tr909_rack_unit(
                                 0.0..=1.2,
                                 0.8,
                                 DRUM_NAMES[v],
-                                KNOB_DARK,
-                                INK_DARK,
+                                knob_cap,
+                                ink_col,
                                 26.0,
                             );
                         }
@@ -1906,12 +1893,16 @@ fn draw_tr909_rack_unit(
                             {
                                 if let Some(c) = clipboard {
                                     *pattern = c.clone();
-                                    *status_text = Some(("Klistrade in i TR-909".to_string(), false));
+                                    *status_text = Some((
+                                        format!("Klistrade in i {}", params.model.name()),
+                                        false,
+                                    ));
                                 }
                             }
                             if ui.small_button("Copy").clicked() {
                                 *clipboard = Some(pattern.clone());
-                                *status_text = Some(("Kopierade TR-909".to_string(), false));
+                                *status_text =
+                                    Some((format!("Kopierade {}", params.model.name()), false));
                             }
                         });
                     });
@@ -1925,12 +1916,24 @@ fn draw_tr909_rack_unit(
                         for v in 0..NUM_DRUM_VOICES {
                             let is_sel = *selected_voice == v;
                             let has_hits = pattern.steps[v].iter().any(|&b| b);
-                            let bg = if is_sel {
-                                Color32::from_rgb(215, 92, 35)
-                            } else if has_hits {
-                                Color32::from_rgb(80, 84, 90)
+                            let (bg, txt) = if is_808_colors {
+                                let b = if is_sel {
+                                    Color32::from_rgb(245, 195, 55)
+                                } else if has_hits {
+                                    Color32::from_rgb(225, 218, 196)
+                                } else {
+                                    Color32::from_rgb(150, 145, 134)
+                                };
+                                (b, INK_DARK)
                             } else {
-                                Color32::from_rgb(122, 124, 128)
+                                let b = if is_sel {
+                                    Color32::from_rgb(215, 92, 35)
+                                } else if has_hits {
+                                    Color32::from_rgb(76, 80, 88)
+                                } else {
+                                    Color32::from_rgb(116, 120, 126)
+                                };
+                                (b, Color32::WHITE)
                             };
                             let label = if has_hits {
                                 format!("* {}", DRUM_NAMES[v])
@@ -1940,10 +1943,7 @@ fn draw_tr909_rack_unit(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(label)
-                                            .strong()
-                                            .size(10.0)
-                                            .color(Color32::WHITE),
+                                        RichText::new(label).strong().size(10.0).color(txt),
                                     )
                                     .min_size(Vec2::new(voice_w, 18.0))
                                     .fill(bg),
@@ -1955,20 +1955,35 @@ fn draw_tr909_rack_unit(
                         }
                         let acc_sel = *selected_voice == NUM_DRUM_VOICES;
                         let acc_hits = pattern.accent.iter().any(|&b| b);
+                        let (acc_bg, acc_txt) = if is_808_colors {
+                            (
+                                if acc_sel {
+                                    Color32::from_rgb(245, 195, 55)
+                                } else {
+                                    Color32::from_rgb(175, 170, 158)
+                                },
+                                INK_DARK,
+                            )
+                        } else {
+                            (
+                                if acc_sel {
+                                    Color32::from_rgb(215, 92, 35)
+                                } else {
+                                    Color32::from_rgb(96, 98, 104)
+                                },
+                                Color32::WHITE,
+                            )
+                        };
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(if acc_hits { "* ACC" } else { "ACC" })
                                         .strong()
                                         .size(10.0)
-                                        .color(Color32::WHITE),
+                                        .color(acc_txt),
                                 )
                                 .min_size(Vec2::new(voice_w, 18.0))
-                                .fill(if acc_sel {
-                                    Color32::from_rgb(215, 92, 35)
-                                } else {
-                                    Color32::from_rgb(96, 98, 104)
-                                }),
+                                .fill(acc_bg),
                             )
                             .clicked()
                         {
@@ -1978,7 +1993,7 @@ fn draw_tr909_rack_unit(
 
                     ui.add_space(4.0);
 
-                    // Classic 16-step TR-909 rectangular grey keys stretched cleanly across faceplate
+                    // 16-step trigger buttons
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0;
                         for s in 0..NUM_STEPS {
@@ -1989,46 +2004,65 @@ fn draw_tr909_rack_unit(
                             };
                             let is_now = playing && s == current_step;
 
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 2.0;
-                                let (led_r, _) = ui.allocate_exact_size(
-                                    Vec2::new(step_w, 7.0),
-                                    egui::Sense::hover(),
-                                );
-                                let led_col = if is_now {
-                                    Color32::from_rgb(255, 220, 60)
-                                } else if active {
-                                    Color32::from_rgb(255, 38, 30)
-                                } else {
-                                    Color32::from_rgb(80, 42, 40)
-                                };
-                                ui.painter().circle_filled(led_r.center(), 3.0, led_col);
-
-                                let btn_col = if active {
-                                    Color32::from_rgb(240, 238, 230)
-                                } else if s % 4 == 0 {
-                                    Color32::from_rgb(162, 158, 150)
-                                } else {
-                                    Color32::from_rgb(142, 138, 130)
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(format!("{:02}", s + 1))
-                                                .size(9.5)
-                                                .color(INK_DARK),
-                                        )
-                                        .min_size(Vec2::new(step_w, 26.0))
-                                        .fill(btn_col),
-                                    )
-                                    .clicked()
-                                {
-                                    if *selected_voice < NUM_DRUM_VOICES {
-                                        pattern.steps[*selected_voice][s] = !active;
+                            ui.push_id(s, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    let (led_r, _) = ui.allocate_exact_size(
+                                        Vec2::new(step_w, 7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let led_col = if is_now {
+                                        Color32::from_rgb(255, 240, 80)
+                                    } else if active {
+                                        Color32::from_rgb(255, 42, 32)
                                     } else {
-                                        pattern.accent[s] = !active;
+                                        Color32::from_rgb(70, 32, 30)
+                                    };
+                                    ui.painter().circle_filled(led_r.center(), 3.0, led_col);
+
+                                    let btn_col = if is_808_colors {
+                                        let base = match s / 4 {
+                                            0 => Color32::from_rgb(228, 68, 36),
+                                            1 => Color32::from_rgb(238, 138, 36),
+                                            2 => Color32::from_rgb(240, 208, 56),
+                                            _ => Color32::from_rgb(236, 232, 220),
+                                        };
+                                        if active {
+                                            base
+                                        } else {
+                                            Color32::from_rgb(
+                                                base.r() / 2 + 25,
+                                                base.g() / 2 + 25,
+                                                base.b() / 2 + 25,
+                                            )
+                                        }
+                                    } else if active {
+                                        Color32::from_rgb(240, 238, 230)
+                                    } else if s % 4 == 0 {
+                                        Color32::from_rgb(162, 158, 150)
+                                    } else {
+                                        Color32::from_rgb(142, 138, 130)
+                                    };
+
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("{:02}", s + 1))
+                                                    .size(9.5)
+                                                    .color(INK_DARK),
+                                            )
+                                            .min_size(Vec2::new(step_w, 26.0))
+                                            .fill(btn_col),
+                                        )
+                                        .clicked()
+                                    {
+                                        if *selected_voice < NUM_DRUM_VOICES {
+                                            pattern.steps[*selected_voice][s] = !active;
+                                        } else {
+                                            pattern.accent[s] = !active;
+                                        }
                                     }
-                                }
+                                });
                             });
                         }
                     });

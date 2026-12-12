@@ -1,7 +1,7 @@
 use crate::dsp::drums::{DrumMachine, DrumModel, DrumParams, NUM_DRUM_VOICES};
 use crate::dsp::effects::{
-    Compressor, CompressorParams, Delay, DelayParams, Distortion, DistortionParams, PcfFilter,
-    PcfParams,
+    Compressor, CompressorParams, Delay, DelayParams, Distortion, DistortionParams, ModFx,
+    ModFxParams, PcfFilter, PcfParams, Reverb, ReverbParams,
 };
 use crate::dsp::fast_tanh;
 use crate::dsp::tb303::{Tb303, Tb303Params};
@@ -28,6 +28,10 @@ pub struct RackParams {
     pub pcf: PcfParams,
     #[serde(default)]
     pub compressor: CompressorParams,
+    #[serde(default)]
+    pub reverb: ReverbParams,
+    #[serde(default)]
+    pub mod_fx: ModFxParams,
     pub seq: SequencerState,
 }
 
@@ -39,9 +43,11 @@ impl Default for RackParams {
         tb303_2.delay_send = true;
 
         let mut tr808 = DrumParams::default();
+        tr808.model = DrumModel::Tr808;
         tr808.volume = 0.72;
 
         let mut tr909 = DrumParams::default();
+        tr909.model = DrumModel::Tr909;
         tr909.volume = 0.85;
 
         Self {
@@ -53,6 +59,8 @@ impl Default for RackParams {
             delay: DelayParams::default(),
             pcf: PcfParams::default(),
             compressor: CompressorParams::default(),
+            reverb: ReverbParams::default(),
+            mod_fx: ModFxParams::default(),
             seq: SequencerState::default(),
         }
     }
@@ -69,6 +77,8 @@ impl RackParams {
             delay: self.delay,
             pcf: self.pcf,
             compressor: self.compressor,
+            reverb: self.reverb,
+            mod_fx: self.mod_fx,
             swing: self.seq.swing,
             master_volume: self.seq.master_volume,
         }
@@ -83,6 +93,8 @@ impl RackParams {
         self.delay = snap.delay;
         self.pcf = snap.pcf;
         self.compressor = snap.compressor;
+        self.reverb = snap.reverb;
+        self.mod_fx = snap.mod_fx;
         self.seq.swing = snap.swing;
         self.seq.master_volume = snap.master_volume;
     }
@@ -147,6 +159,8 @@ pub struct AudioEngine {
     delay: Delay,
     pcf: PcfFilter,
     compressor: Compressor,
+    reverb: Reverb,
+    mod_fx: ModFx,
 
     // Sequencer clock
     sample_counter: f64,
@@ -167,6 +181,8 @@ impl AudioEngine {
             delay: Delay::new(sample_rate),
             pcf: PcfFilter::new(sample_rate),
             compressor: Compressor::new(sample_rate),
+            reverb: Reverb::new(sample_rate),
+            mod_fx: ModFx::new(sample_rate),
             sample_counter: 0.0,
             step_idx: 0,
             bar_idx: 0,
@@ -530,7 +546,9 @@ impl AudioEngine {
         let delay_out = self.delay.process(delay_bus, &ctrl.delay);
 
         let summed = (dry_mix + pcf_out + delay_out) * ctrl.master_volume;
-        let compressed = self.compressor.process(summed, &ctrl.compressor);
+        let modded = self.mod_fx.process(summed, &ctrl.mod_fx);
+        let reverbed = self.reverb.process(modded, &ctrl.reverb);
+        let compressed = self.compressor.process(reverbed, &ctrl.compressor);
         fast_tanh(compressed)
     }
 }

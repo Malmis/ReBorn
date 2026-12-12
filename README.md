@@ -6,17 +6,15 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
 
 ## Funktioner
 
-### 4 klassiska hårdvarumoduler
-- **2× TB-303 (Acid Bassline)**
-  - Sawtooth- och Square-oscillator (`SAW` / `SQR`)
-  - 4-pols resonant lågpassfilter med **Tune**, **Cutoff**, **Reso**, **Env.Mod**, **Decay** och **Accent**
-  - 16-stegssequencer med **Gate**, **Not** (vänsterklick `+1` halvton, högerklick `-1` halvton), **Oktav** (`-`, `0`, `+`), **Accent** (`A`) och **Slide** (`S`)
-- **TR-808 Rhythm Composer**
-  - Helt realtidssyntetiserad 808 (BD, SD, LT, MT, HT, CP, CH, OH + Accent)
-  - 8 röda level-rattar och klassiska 4-färgade stegknappar med röda LED-lampor
-- **TR-909 Rhythm Composer**
-  - Helt realtidssyntetiserad 909 (BD, SD, LT, MT, HT, CP, CH, OH + Accent)
-  - 8 level-rattar och klassiska grå 909-stegknappar med röda LED-lampor
+### 4 utbytbara hårdvarumoduler (klassisk RB-338-uppsättning som standard)
+- **2× Synt-platser (standard: `TB-303` + `TB-303`)** — byt fritt direkt på modulen mellan:
+  - **TB-303**: Saw/Square + 4-pols resonant acid-filter, Slide & Accent
+  - **SH-101**: Saw/PWM + sub-oscillator (`-1` oktav)
+  - **MINIMOOG**: 3 fetstämda oscillatorer + varm mättnad
+  - **JUNO-106**: Klassiska house/techno-ackordstabs + chorus-shimmer
+  - **FM-DX**: 2-operatörs FM-syntes för rave-bas och metalliska klockor
+- **2× Trummaskins-platser (standard: `TR-808` + `TR-909`)** — byt fritt direkt på modulen mellan:
+  - **TR-808**, **TR-909**, **TR-606** (Drumatix), **TR-707** (inkl. cowbell) och **CR-78** (vintage analog rytmbox)
 
 ### Mixer & Effektrack
 - **MIX-strip per maskin**: Vertikal volymregel (`VOL`), **Mute (`M`)**, **Solo (`S`)** samt effekt-sends (**DIST**, **PCF**, **DELAY**).
@@ -25,6 +23,8 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
 - **DELAY**: Tempo/ms-delay med röd LED-display, **TIME**, **F.BACK** och **LEVEL**.
 - **DIST**: Overdrive/waveshaper med **AMOUNT** och **SHAPE**.
 - **COMP (Master Compressor)**: På/av-knapp med röd LED, **RATIO**, **THRES** samt realtids **GR** (Gain Reduction)-mätare.
+- **REVERB**: Hall-reverb med på/av-LED, **SIZE** och **MIX** (av som standard).
+- **MOD FX**: Valbar **CHOR** (Chorus), **PHAS** (Phaser) eller **CRUSH** (Bitcrusher) med på/av-LED, **DEPTH** och **RATE** (av som standard).
 
 ### Patterns, Song Mode & Automation
 - **8 pattern-platser (`A1–A4`, `B1–B4`)** med ett förprogrammerat acid/techno-mönster på `A1`.
@@ -66,19 +66,21 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
 
 ```text
 reborn/
-├── Cargo.toml           # Beroenden (eframe, cpal, rfd, serde, serde_json)
+├── Cargo.toml           # Beroenden (eframe, cpal, midir, rfd, serde, serde_json)
 ├── src/
 │   ├── main.rs          # Startpunkt och fönsterkonfiguration
-│   ├── audio.rs         # Ljudmotor (cpal WASAPI), mixer & realtidsclocka
+│   ├── audio.rs         # Ljudmotor (cpal WASAPI), mixer, MIDI & realtidsclocka
 │   ├── sequencer.rs     # Patterns, Song Mode, automation & ControlSnapshot
 │   ├── rbs.rs           # Spara/öppna .reborn samt import av gamla .rbs-filer
+│   ├── wav_export.rs    # Offline-rendering till 16-bitars 44,1 kHz stereo WAV
+│   ├── midi.rs          # MIDI-ingång för live-spelning och CC-styrning (midir)
 │   ├── gui.rs           # ReBirth RB-338 rack-gränssnitt (egui)
 │   ├── knob.rs          # Anpassade hårdvarukomponenter (rattar, reglar, LED)
 │   └── dsp/
 │       ├── mod.rs       # Hjälpfunktioner, brusgenerator & 1-polsfilter
-│       ├── tb303.rs     # TB-303 synt & 4-pols resonant filter
-│       ├── drums.rs     # Syntetiserade TR-808 & TR-909 trummaskiner
-│       └── effects.rs   # Distortion, Delay & PCF-filter
+│       ├── tb303.rs     # Syntmodeller (TB-303, SH-101, Minimoog, Juno-106, FM-DX)
+│       ├── drums.rs     # Trummaskiner (TR-808, TR-909, TR-606, TR-707, CR-78)
+│       └── effects.rs   # Distortion, Delay, PCF, Compressor, Reverb & Mod FX
 ```
 
 ---
