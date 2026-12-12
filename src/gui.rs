@@ -3,10 +3,12 @@ use crate::dsp::drums::{DrumParams, DRUM_NAMES, NUM_DRUM_VOICES};
 use crate::dsp::effects::PcfMode;
 use crate::dsp::tb303::{Tb303Params, Waveform};
 use crate::knob::{led_display, rotary_knob, vertical_fader};
+use crate::midi::MidiManager;
 use crate::rbs::{load_song, save_song};
 use crate::sequencer::{
     DrumPattern, Pattern, Tb303Step, NOTE_NAMES, NUM_PATTERNS, NUM_STEPS, PATTERN_NAMES,
 };
+use crate::wav_export::export_wav;
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke, Ui, Vec2};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -42,6 +44,7 @@ pub struct RebornApp {
     drum_clipboard: Option<DrumPattern>,
     selected_808_voice: usize, // 0..7 = BD..OH, 8 = ACC
     selected_909_voice: usize, // 0..7 = BD..OH, 8 = ACC
+    midi: MidiManager,
 }
 
 impl RebornApp {
@@ -61,6 +64,7 @@ impl RebornApp {
             drum_clipboard: None,
             selected_808_voice: 0,
             selected_909_voice: 0,
+            midi: MidiManager::new(),
         }
     }
 
@@ -161,6 +165,34 @@ impl RebornApp {
             }
         }
     }
+
+    fn handle_export_wav(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportera WAV")
+            .set_file_name("reborn_export.wav")
+            .add_filter("WAV Audio (.wav)", &["wav"])
+            .save_file()
+        {
+            match export_wav(&path, &self.params) {
+                Ok(msg) => self.status_text = Some((msg, false)),
+                Err(err) => self.status_text = Some((err, true)),
+            }
+        }
+    }
+
+    fn apply_midi_cc(&mut self, cc: u8, val: u8) {
+        let norm = val as f32 / 127.0;
+        match cc {
+            74 => self.params.tb303_1.cutoff = norm,
+            71 => self.params.tb303_1.resonance = norm,
+            1 => self.params.tb303_1.env_mod = norm,
+            75 => self.params.tb303_1.decay = norm,
+            7 => self.params.seq.master_volume = norm * 1.2,
+            91 => self.params.delay.level = norm,
+            93 => self.params.distortion.amount = norm,
+            _ => {}
+        }
+    }
 }
 
 impl eframe::App for RebornApp {
@@ -181,6 +213,20 @@ impl eframe::App for RebornApp {
             }
         }
 
+        // Drain incoming MIDI CC messages
+        let mut ccs_to_apply = Vec::new();
+        if let Ok(mut ccs) = self.shared.midi_ccs.try_lock() {
+            if !ccs.is_empty() {
+                ccs_to_apply.extend(ccs.drain(..));
+            }
+        }
+        for (cc, val) in ccs_to_apply {
+            self.apply_midi_cc(cc, val);
+        }
+        if self.midi.connected_port.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+
         // Live-animate knobs during SONG playback
         if self.params.seq.playing && self.params.seq.song_mode && !self.params.seq.recording {
             if let Ok(pc) = self.shared.playback_controls.try_lock() {
@@ -199,6 +245,7 @@ impl eframe::App for RebornApp {
             self.shared.active_patterns[3].load(Ordering::Relaxed),
         ];
         let peak = self.shared.get_peak();
+        let comp_gr = self.shared.get_comp_gr();
 
         let mut pending_all_switch: Option<usize> = None;
         let mut pending_unit_switch: Option<(usize, usize)> = None;
@@ -419,7 +466,7 @@ impl eframe::App for RebornApp {
 
                     ui.separator();
 
-                    // File & Reset buttons (clean ASCII text)
+                    // File, WAV Export, MIDI & Reset buttons
                     if ui.button("Öppna").on_hover_text("Öppna .rbs eller .reborn").clicked() {
                         self.handle_open();
                     }
@@ -430,7 +477,14 @@ impl eframe::App for RebornApp {
                         self.handle_save(true);
                     }
                     if ui
-                        .button("Reset reglage")
+                        .button("Export WAV")
+                        .on_hover_text("Exportera inspelad låt (eller 4 takter pattern) som WAV-ljudfil")
+                        .clicked()
+                    {
+                        self.handle_export_wav();
+                    }
+                    if ui
+                        .button("Reset")
                         .on_hover_text("Återställ alla reglage till ursprungsläge")
                         .clicked()
                     {
@@ -440,6 +494,55 @@ impl eframe::App for RebornApp {
                             false,
                         ));
                     }
+
+                    // MIDI Input selector popup
+                    let midi_label = match &self.midi.connected_port {
+                        Some(_) => "MIDI: ON",
+                        None => "MIDI",
+                    };
+                    let midi_fill = if self.midi.connected_port.is_some() {
+                        Color32::from_rgb(55, 165, 95)
+                    } else {
+                        Color32::from_rgb(60, 68, 80)
+                    };
+                    ui.menu_button(
+                        RichText::new(midi_label).strong().size(10.5).color(Color32::WHITE),
+                        |ui| {
+                            if ui.button("Uppdatera MIDI-enheter").clicked() {
+                                self.midi.refresh_ports();
+                            }
+                            if self.midi.connected_port.is_some() && ui.button("Koppla från MIDI").clicked() {
+                                self.midi.disconnect();
+                                self.status_text = Some(("MIDI frånkopplad".to_string(), false));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if self.midi.available_ports.is_empty() {
+                                ui.label("Inga MIDI-enheter hittades");
+                            } else {
+                                let ports = self.midi.available_ports.clone();
+                                for (idx, name) in ports.iter().enumerate() {
+                                    let is_conn = self.midi.connected_port.as_deref() == Some(name.as_str());
+                                    if ui.selectable_label(is_conn, name).clicked() {
+                                        match self.midi.connect(idx, self.shared.clone()) {
+                                            Ok(msg) => self.status_text = Some((msg, false)),
+                                            Err(err) => self.status_text = Some((err, true)),
+                                        }
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Ch1: 303#1 | Ch2: 303#2 | Ch10: Trummor\nCC74: Cutoff | CC71: Reso | CC1: EnvMod")
+                                    .size(9.5)
+                                    .color(Color32::from_rgb(175, 185, 195)),
+                            );
+                        },
+                    )
+                    .response
+                    .on_hover_text("Anslut MIDI-keyboard eller controller");
+                    let _ = midi_fill;
 
                     // Compact right-aligned ReBorn RB-338 logo badge
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -786,7 +889,7 @@ impl eframe::App for RebornApp {
                             "AMOUNT",
                             KNOB_DARK,
                             Color32::WHITE,
-                            34.0,
+                            32.0,
                         );
                         ui.add_space(14.0);
                         rotary_knob(
@@ -797,8 +900,93 @@ impl eframe::App for RebornApp {
                             "SHAPE",
                             KNOB_DARK,
                             Color32::WHITE,
-                            34.0,
+                            32.0,
                         );
+                    });
+
+                    ui.add_space(8.0);
+
+                    // --- COMPRESSOR SECTION (classic ReBirth bottom-right COMP) ---
+                    Frame::none()
+                        .fill(HEADER_BLUE)
+                        .rounding(Rounding::same(2.0))
+                        .inner_margin(Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let led_col = if self.params.compressor.enabled {
+                                    Color32::from_rgb(245, 55, 45)
+                                } else {
+                                    Color32::from_rgb(70, 30, 30)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new("")
+                                            .min_size(Vec2::new(16.0, 10.0))
+                                            .fill(led_col),
+                                    )
+                                    .on_hover_text("Slå på/av Master Compressor")
+                                    .clicked()
+                                {
+                                    self.params.compressor.enabled = !self.params.compressor.enabled;
+                                }
+                                ui.label(RichText::new("COMP").strong().size(10.5).color(Color32::WHITE));
+                            });
+                        });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        rotary_knob(
+                            ui,
+                            &mut self.params.compressor.ratio,
+                            0.0..=1.0,
+                            0.40,
+                            "RATIO",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            32.0,
+                        );
+                        ui.add_space(14.0);
+                        rotary_knob(
+                            ui,
+                            &mut self.params.compressor.threshold,
+                            0.0..=1.0,
+                            0.45,
+                            "THRES",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            32.0,
+                        );
+                    });
+                    ui.add_space(3.0);
+                    // Horizontal Gain Reduction LED meter
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("GR").size(8.5).color(Color32::from_rgb(190, 200, 210)));
+                        let (gr_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(134.0, 9.0), egui::Sense::hover());
+                        let p = ui.painter();
+                        p.rect_filled(gr_rect, 1.5, Color32::from_rgb(18, 20, 24));
+                        let segs = 12;
+                        let seg_w = (gr_rect.width() - 4.0) / segs as f32;
+                        let lit = (comp_gr.clamp(0.0, 1.0) * segs as f32).round() as usize;
+                        for i in 0..segs {
+                            let is_lit = i < lit;
+                            let col = if is_lit {
+                                if i >= 8 {
+                                    Color32::from_rgb(245, 55, 45)
+                                } else {
+                                    Color32::from_rgb(245, 175, 45)
+                                }
+                            } else {
+                                Color32::from_rgb(45, 36, 26)
+                            };
+                            let r = egui::Rect::from_min_size(
+                                egui::pos2(gr_rect.left() + 2.0 + i as f32 * seg_w, gr_rect.top() + 2.0),
+                                Vec2::new((seg_w - 1.5).max(2.0), gr_rect.height() - 4.0),
+                            );
+                            p.rect_filled(r, 1.0, col);
+                        }
                     });
                 });
             });

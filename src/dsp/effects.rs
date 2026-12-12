@@ -137,3 +137,73 @@ impl PcfFilter {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CompressorParams {
+    pub enabled: bool,
+    pub threshold: f32, // 0.0 .. 1.0 (maps to -30 dB .. 0 dB)
+    pub ratio: f32,     // 0.0 .. 1.0 (maps to 1:1 .. 10:1)
+}
+
+impl Default for CompressorParams {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: 0.45,
+            ratio: 0.40,
+        }
+    }
+}
+
+/// Classic master bus compressor (ReBirth RB-338 COMP)
+pub struct Compressor {
+    env: f32,
+    attack_coeff: f32,
+    release_coeff: f32,
+    pub gain_reduction: f32, // 0.0 .. 1.0 for meter display
+}
+
+impl Compressor {
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            env: 0.0,
+            attack_coeff: (-1.0 / (0.006 * sample_rate)).exp(),
+            release_coeff: (-1.0 / (0.120 * sample_rate)).exp(),
+            gain_reduction: 0.0,
+        }
+    }
+
+    pub fn process(&mut self, input: f32, params: &CompressorParams) -> f32 {
+        if !params.enabled {
+            self.gain_reduction = 0.0;
+            return input;
+        }
+
+        let level = input.abs();
+        if level > self.env {
+            self.env = self.attack_coeff * self.env + (1.0 - self.attack_coeff) * level;
+        } else {
+            self.env = self.release_coeff * self.env + (1.0 - self.release_coeff) * level;
+        }
+
+        // Threshold in linear amplitude (~0.08 to 1.0)
+        let thresh_db = -28.0 + params.threshold * 28.0;
+        let thresh_lin = 10.0_f32.powf(thresh_db / 20.0);
+        let ratio = 1.0 + params.ratio * 9.0; // 1:1 to 10:1
+
+        let gain = if self.env > thresh_lin && self.env > 1e-6 {
+            let env_db = 20.0 * self.env.log10();
+            let over_db = env_db - thresh_db;
+            let reduced_db = over_db * (1.0 - 1.0 / ratio);
+            self.gain_reduction = (reduced_db / 18.0).clamp(0.0, 1.0);
+            10.0_f32.powf(-reduced_db / 20.0)
+        } else {
+            self.gain_reduction *= 0.995;
+            1.0
+        };
+
+        // Subtle automatic makeup gain
+        let makeup = 1.0 + params.ratio * (1.0 - params.threshold) * 0.65;
+        fast_tanh(input * gain * makeup)
+    }
+}

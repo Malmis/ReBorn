@@ -1,6 +1,7 @@
 use crate::dsp::drums::{DrumMachine, DrumModel, DrumParams, NUM_DRUM_VOICES};
 use crate::dsp::effects::{
-    Delay, DelayParams, Distortion, DistortionParams, PcfFilter, PcfParams,
+    Compressor, CompressorParams, Delay, DelayParams, Distortion, DistortionParams, PcfFilter,
+    PcfParams,
 };
 use crate::dsp::fast_tanh;
 use crate::dsp::tb303::{Tb303, Tb303Params};
@@ -9,6 +10,12 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug)]
+pub enum MidiEvent {
+    NoteOn { channel: u8, note: u8, velocity: u8 },
+    NoteOff { channel: u8 },
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RackParams {
@@ -19,6 +26,8 @@ pub struct RackParams {
     pub distortion: DistortionParams,
     pub delay: DelayParams,
     pub pcf: PcfParams,
+    #[serde(default)]
+    pub compressor: CompressorParams,
     pub seq: SequencerState,
 }
 
@@ -43,6 +52,7 @@ impl Default for RackParams {
             distortion: DistortionParams::default(),
             delay: DelayParams::default(),
             pcf: PcfParams::default(),
+            compressor: CompressorParams::default(),
             seq: SequencerState::default(),
         }
     }
@@ -58,6 +68,7 @@ impl RackParams {
             distortion: self.distortion,
             delay: self.delay,
             pcf: self.pcf,
+            compressor: self.compressor,
             swing: self.seq.swing,
             master_volume: self.seq.master_volume,
         }
@@ -71,6 +82,7 @@ impl RackParams {
         self.distortion = snap.distortion;
         self.delay = snap.delay;
         self.pcf = snap.pcf;
+        self.compressor = snap.compressor;
         self.seq.swing = snap.swing;
         self.seq.master_volume = snap.master_volume;
     }
@@ -88,7 +100,10 @@ pub struct SharedAudio {
     pub recorded_events: Mutex<Vec<[usize; 4]>>,
     pub recorded_automation: Mutex<Vec<ControlSnapshot>>,
     pub playback_controls: Mutex<Option<ControlSnapshot>>,
+    pub midi_notes: Mutex<Vec<MidiEvent>>,
+    pub midi_ccs: Mutex<Vec<(u8, u8)>>,
     pub peak_bits: AtomicU32,
+    pub comp_gr_bits: AtomicU32,
 }
 
 impl SharedAudio {
@@ -106,16 +121,23 @@ impl SharedAudio {
             recorded_events: Mutex::new(Vec::new()),
             recorded_automation: Mutex::new(Vec::new()),
             playback_controls: Mutex::new(None),
+            midi_notes: Mutex::new(Vec::new()),
+            midi_ccs: Mutex::new(Vec::new()),
             peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+            comp_gr_bits: AtomicU32::new(0.0_f32.to_bits()),
         })
     }
 
     pub fn get_peak(&self) -> f32 {
         f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
     }
+
+    pub fn get_comp_gr(&self) -> f32 {
+        f32::from_bits(self.comp_gr_bits.load(Ordering::Relaxed))
+    }
 }
 
-struct AudioEngine {
+pub struct AudioEngine {
     sample_rate: f32,
     tb303_1: Tb303,
     tb303_2: Tb303,
@@ -124,6 +146,7 @@ struct AudioEngine {
     distortion: Distortion,
     delay: Delay,
     pcf: PcfFilter,
+    compressor: Compressor,
 
     // Sequencer clock
     sample_counter: f64,
@@ -133,7 +156,7 @@ struct AudioEngine {
 }
 
 impl AudioEngine {
-    fn new(sample_rate: f32) -> Self {
+    pub fn new(sample_rate: f32) -> Self {
         Self {
             sample_rate,
             tb303_1: Tb303::new(sample_rate),
@@ -143,10 +166,118 @@ impl AudioEngine {
             distortion: Distortion::new(),
             delay: Delay::new(sample_rate),
             pcf: PcfFilter::new(sample_rate),
+            compressor: Compressor::new(sample_rate),
             sample_counter: 0.0,
             step_idx: 0,
             bar_idx: 0,
             was_playing: false,
+        }
+    }
+
+    pub fn handle_midi_event(&mut self, ev: MidiEvent) {
+        match ev {
+            MidiEvent::NoteOn {
+                channel,
+                note,
+                velocity,
+            } => {
+                let accent = velocity >= 100;
+                match channel {
+                    // Ch 1 (0): TB-303 #1
+                    0 => self.tb303_1.trigger(note as f32, accent, false),
+                    // Ch 2 (1): TB-303 #2
+                    1 => self.tb303_2.trigger(note as f32, accent, false),
+                    // Ch 10 (9): General MIDI Drums (808 & 909)
+                    9 => {
+                        let voice = match note {
+                            35 | 36 => Some(0), // BD
+                            38 | 40 => Some(1), // SD
+                            41 | 43 => Some(2), // LT
+                            45 | 47 => Some(3), // MT
+                            48 | 50 => Some(4), // HT
+                            39 => Some(5),      // CP
+                            42 | 44 => Some(6), // CH
+                            46 => Some(7),      // OH
+                            _ => None,
+                        };
+                        if let Some(v) = voice {
+                            self.tr808.trigger(v, accent);
+                            self.tr909.trigger(v, accent);
+                        }
+                    }
+                    // Any other channel defaults to TB-303 #1
+                    _ => self.tb303_1.trigger(note as f32, accent, false),
+                }
+            }
+            MidiEvent::NoteOff { channel } => match channel {
+                1 => self.tb303_2.release(),
+                9 => {}
+                _ => self.tb303_1.release(),
+            },
+        }
+    }
+
+    /// Offline render helper for WAV export (no shared atomics needed)
+    pub fn process_offline_sample(&mut self, params: &RackParams, bar_out: &mut usize) -> f32 {
+        if !self.was_playing {
+            self.was_playing = true;
+            self.step_idx = 0;
+            self.bar_idx = 0;
+            self.sample_counter = 0.0;
+            self.trigger_step_offline(0, params);
+        }
+
+        let ctrl_for_clock = self.active_controls(params);
+        let base_step_samples = (60.0 / params.seq.bpm as f64) * 0.25 * self.sample_rate as f64;
+        let swing_offset = if self.step_idx % 2 == 0 {
+            base_step_samples * (ctrl_for_clock.swing as f64 * 0.45)
+        } else {
+            -base_step_samples * (ctrl_for_clock.swing as f64 * 0.45)
+        };
+        let step_samples = (base_step_samples + swing_offset).max(64.0);
+
+        self.sample_counter += 1.0;
+        if self.sample_counter >= step_samples {
+            self.sample_counter -= step_samples;
+            self.step_idx = (self.step_idx + 1) % NUM_STEPS;
+            if self.step_idx == 0 {
+                self.bar_idx += 1;
+            }
+            self.trigger_step_offline(self.step_idx, params);
+        }
+        *bar_out = self.bar_idx;
+
+        let ctrl = self.active_controls(params);
+        self.render_dsp(&ctrl)
+    }
+
+    fn trigger_step_offline(&mut self, step: usize, params: &RackParams) {
+        let pats = self.resolve_patterns(params);
+        let s1 = params.seq.patterns[pats[0]].tb303_1[step];
+        if s1.gate {
+            self.tb303_1.trigger(s1.midi_note(), s1.accent, s1.slide);
+        } else {
+            self.tb303_1.release();
+        }
+        let s2 = params.seq.patterns[pats[1]].tb303_2[step];
+        if s2.gate {
+            self.tb303_2.trigger(s2.midi_note(), s2.accent, s2.slide);
+        } else {
+            self.tb303_2.release();
+        }
+        let p808 = &params.seq.patterns[pats[2]].tr808;
+        let acc808 = p808.accent[step];
+        for v in 0..NUM_DRUM_VOICES {
+            if p808.steps[v][step] {
+                self.tr808.trigger(v, acc808);
+            }
+        }
+        let p909 = &params.seq.patterns[pats[3]].tr909;
+        let acc909 = p909.accent[step];
+        for v in 0..NUM_DRUM_VOICES {
+            if p909.steps[v][step] {
+                self.tr909.trigger(v, acc909);
+            }
         }
     }
 
@@ -308,7 +439,14 @@ impl AudioEngine {
         }
 
         let ctrl = self.active_controls(params);
+        let out = self.render_dsp(&ctrl);
+        shared
+            .comp_gr_bits
+            .store(self.compressor.gain_reduction.to_bits(), Ordering::Relaxed);
+        out
+    }
 
+    fn render_dsp(&mut self, ctrl: &ControlSnapshot) -> f32 {
         let any_solo =
             ctrl.tb303_1.solo || ctrl.tb303_2.solo || ctrl.tr808.solo || ctrl.tr909.solo;
 
@@ -391,8 +529,9 @@ impl AudioEngine {
         let pcf_out = self.pcf.process(pcf_bus, &ctrl.pcf);
         let delay_out = self.delay.process(delay_bus, &ctrl.delay);
 
-        let master = fast_tanh((dry_mix + pcf_out + delay_out) * ctrl.master_volume);
-        master
+        let summed = (dry_mix + pcf_out + delay_out) * ctrl.master_volume;
+        let compressed = self.compressor.process(summed, &ctrl.compressor);
+        fast_tanh(compressed)
     }
 }
 
@@ -420,6 +559,11 @@ pub fn start_audio_stream(shared: Arc<SharedAudio>) -> Result<cpal::Stream, Stri
                 if let Ok(guard) = shared.params.try_lock() {
                     cached_params = guard.clone();
                 }
+                if let Ok(mut notes) = shared.midi_notes.try_lock() {
+                    for ev in notes.drain(..) {
+                        engine.handle_midi_event(ev);
+                    }
+                }
                 let mut peak = 0.0_f32;
                 for frame in data.chunks_mut(channels) {
                     let s = engine.process_sample(&cached_params, &shared);
@@ -438,6 +582,11 @@ pub fn start_audio_stream(shared: Arc<SharedAudio>) -> Result<cpal::Stream, Stri
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                 if let Ok(guard) = shared.params.try_lock() {
                     cached_params = guard.clone();
+                }
+                if let Ok(mut notes) = shared.midi_notes.try_lock() {
+                    for ev in notes.drain(..) {
+                        engine.handle_midi_event(ev);
+                    }
                 }
                 let mut peak = 0.0_f32;
                 for frame in data.chunks_mut(channels) {

@@ -24,6 +24,7 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
 - **PCF (Pattern Controlled Filter)**: Valbart Bandpass (`BP`) eller Lowpass (`LP`) med vertikala **FREQ**- och **Q**-reglar.
 - **DELAY**: Tempo/ms-delay med röd LED-display, **TIME**, **F.BACK** och **LEVEL**.
 - **DIST**: Overdrive/waveshaper med **AMOUNT** och **SHAPE**.
+- **COMP (Master Compressor)**: På/av-knapp med röd LED, **RATIO**, **THRES** samt realtids **GR** (Gain Reduction)-mätare.
 
 ### Patterns, Song Mode & Automation
 - **8 pattern-platser (`A1–A4`, `B1–B4`)** med ett förprogrammerat acid/techno-mönster på `A1`.
@@ -37,9 +38,15 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
   - Tryck **PLAY** i **SONG**-läge så spelas hela låten upp medan rattarna vrider sig själva i realtid.
 - **Reset reglage**: Återställer alla rattar, volymer och effekter till ursprungsläge.
 
-### Filstöd (Öppna & Spara)
+### Filstöd, WAV-export & MIDI
 - **`.reborn` / `.json`**: Sparar och öppnar hela projektet förlustfritt (alla 8 patterns, reglagelägen, inspelad låt och automation).
 - **`.rbs` (Propellerhead ReBirth)**: Importstöd för både **ReBirth 2.x** (`CAT ` / `RB40` IFF-format) och **ReBirth 1.x** (`MThd` MIDI/SysEx).
+- **Export WAV**: Offline-renderar din inspelade låt (inklusive all automation) eller 4 takter av ditt nuvarande pattern direkt till en 16-bitars 44,1 kHz stereo `.wav`-fil.
+- **MIDI-stöd (`MIDI`-menyn)**: Anslut MIDI-keyboard eller MIDI-controller:
+  - **Kanal 1**: Spela **TB-303 #1** live
+  - **Kanal 2**: Spela **TB-303 #2** live
+  - **Kanal 10**: Trigga **TR-808 / TR-909** (GM-trummappning)
+  - **MIDI CC**: `CC 74` (Cutoff), `CC 71` (Reso), `CC 1` (EnvMod), `CC 75` (Decay), `CC 7` (Master Vol), `CC 91` (Delay Level), `CC 93` (Distortion Amount)
 
 ---
 

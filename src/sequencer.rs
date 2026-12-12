@@ -1,5 +1,5 @@
 use crate::dsp::drums::{DrumParams, NUM_DRUM_VOICES};
-use crate::dsp::effects::{DelayParams, DistortionParams, PcfParams};
+use crate::dsp::effects::{CompressorParams, DelayParams, DistortionParams, PcfParams};
 use crate::dsp::tb303::Tb303Params;
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +181,8 @@ pub struct ControlSnapshot {
     pub distortion: DistortionParams,
     pub delay: DelayParams,
     pub pcf: PcfParams,
+    #[serde(default)]
+    pub compressor: CompressorParams,
     pub swing: f32,
     pub master_volume: f32,
 }
@@ -206,6 +208,7 @@ impl Default for ControlSnapshot {
             distortion: DistortionParams::default(),
             delay: DelayParams::default(),
             pcf: PcfParams::default(),
+            compressor: CompressorParams::default(),
             swing: 0.12,
             master_volume: 0.8,
         }

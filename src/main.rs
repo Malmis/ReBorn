@@ -2,8 +2,10 @@ mod audio;
 mod dsp;
 mod gui;
 mod knob;
+mod midi;
 mod rbs;
 mod sequencer;
+mod wav_export;
 
 use audio::{start_audio_stream, SharedAudio};
 use gui::RebornApp;
