@@ -1,0 +1,1862 @@
+use crate::audio::{RackParams, SharedAudio};
+use crate::dsp::drums::{DrumParams, DRUM_NAMES, NUM_DRUM_VOICES};
+use crate::dsp::effects::PcfMode;
+use crate::dsp::tb303::{Tb303Params, Waveform};
+use crate::knob::{led_display, rotary_knob, vertical_fader};
+use crate::rbs::{load_song, save_song};
+use crate::sequencer::{
+    DrumPattern, Pattern, Tb303Step, NOTE_NAMES, NUM_PATTERNS, NUM_STEPS, PATTERN_NAMES,
+};
+use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke, Ui, Vec2};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+// Authentic ReBirth RB-338 Hardware Color Palette
+const STEEL_TOP: Color32 = Color32::from_rgb(86, 96, 110);
+const STEEL_DARK: Color32 = Color32::from_rgb(66, 74, 86);
+const STEEL_MIX: Color32 = Color32::from_rgb(96, 108, 122);
+const STEEL_PAT: Color32 = Color32::from_rgb(82, 92, 104);
+const SILVER_303: Color32 = Color32::from_rgb(202, 206, 212);
+const CHARCOAL_808: Color32 = Color32::from_rgb(42, 38, 36);
+const GREY_909: Color32 = Color32::from_rgb(200, 197, 188);
+const HEADER_GREEN: Color32 = Color32::from_rgb(122, 146, 48);
+const HEADER_RED: Color32 = Color32::from_rgb(185, 42, 38);
+const HEADER_BLUE: Color32 = Color32::from_rgb(46, 102, 166);
+const KNOB_DARK: Color32 = Color32::from_rgb(44, 48, 54);
+const KNOB_RED_808: Color32 = Color32::from_rgb(188, 38, 32);
+const INK_DARK: Color32 = Color32::from_rgb(24, 26, 30);
+const INK_CREAM: Color32 = Color32::from_rgb(232, 226, 208);
+
+const PAT_COL_W: f32 = 104.0;
+const MIX_COL_W: f32 = 122.0;
+
+pub struct RebornApp {
+    shared: Arc<SharedAudio>,
+    params: RackParams,
+    audio_error: Option<String>,
+    current_file: Option<PathBuf>,
+    status_text: Option<(String, bool)>,
+    pattern_clipboard: Option<Pattern>,
+    tb303_clipboard: Option<[Tb303Step; NUM_STEPS]>,
+    drum_clipboard: Option<DrumPattern>,
+    selected_808_voice: usize, // 0..7 = BD..OH, 8 = ACC
+    selected_909_voice: usize, // 0..7 = BD..OH, 8 = ACC
+}
+
+impl RebornApp {
+    pub fn new(shared: Arc<SharedAudio>, audio_error: Option<String>) -> Self {
+        let params = shared.params.lock().unwrap().clone();
+        Self {
+            shared,
+            params,
+            audio_error,
+            current_file: None,
+            status_text: Some((
+                "Redo - öppna .rbs/.reborn eller tryck PLAY".to_string(),
+                false,
+            )),
+            pattern_clipboard: None,
+            tb303_clipboard: None,
+            drum_clipboard: None,
+            selected_808_voice: 0,
+            selected_909_voice: 0,
+        }
+    }
+
+    fn sync_to_audio(&self) {
+        if let Ok(mut guard) = self.shared.params.try_lock() {
+            *guard = self.params.clone();
+        }
+    }
+
+    fn switch_all_patterns(&mut self, target: usize) {
+        let old_idx = self.params.seq.current_pattern;
+        self.params.seq.patterns[old_idx].controls = self.params.capture_controls();
+        self.params.seq.current_pattern = target;
+        self.params.seq.unit_patterns = [target; 4];
+        let next_ctrl = self.params.seq.patterns[target].controls.clone();
+        self.params.apply_controls(&next_ctrl);
+    }
+
+    fn switch_unit_pattern(&mut self, unit: usize, target: usize) {
+        if self.params.seq.link_patterns {
+            self.switch_all_patterns(target);
+            return;
+        }
+        let old_p = self.params.seq.unit_patterns[unit];
+        if old_p == target {
+            return;
+        }
+        // Save leaving unit's own controls to its old pattern, load new pattern's controls for this unit
+        match unit {
+            0 => {
+                self.params.seq.patterns[old_p].controls.tb303_1 = self.params.tb303_1;
+                self.params.tb303_1 = self.params.seq.patterns[target].controls.tb303_1;
+            }
+            1 => {
+                self.params.seq.patterns[old_p].controls.tb303_2 = self.params.tb303_2;
+                self.params.tb303_2 = self.params.seq.patterns[target].controls.tb303_2;
+            }
+            2 => {
+                self.params.seq.patterns[old_p].controls.tr808 = self.params.tr808;
+                self.params.tr808 = self.params.seq.patterns[target].controls.tr808;
+            }
+            3 => {
+                self.params.seq.patterns[old_p].controls.tr909 = self.params.tr909;
+                self.params.tr909 = self.params.seq.patterns[target].controls.tr909;
+            }
+            _ => {}
+        }
+        self.params.seq.unit_patterns[unit] = target;
+    }
+
+    fn handle_open(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Öppna ReBirth / Reborn-fil")
+            .add_filter("ReBirth & Reborn", &["rbs", "reborn", "json"])
+            .add_filter("ReBirth Song (.rbs)", &["rbs"])
+            .add_filter("Reborn Song (.reborn)", &["reborn", "json"])
+            .pick_file()
+        {
+            match load_song(&path) {
+                Ok(res) => {
+                    self.params = res.params;
+                    let is_rbs = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("rbs"))
+                        .unwrap_or(false);
+                    self.current_file = if is_rbs { None } else { Some(path) };
+                    self.status_text = Some((res.status_message, false));
+                }
+                Err(err) => {
+                    self.status_text = Some((err, true));
+                }
+            }
+        }
+    }
+
+    fn handle_save(&mut self, save_as: bool) {
+        let target = if !save_as && self.current_file.is_some() {
+            self.current_file.clone()
+        } else {
+            rfd::FileDialog::new()
+                .set_title("Spara Reborn-låt")
+                .set_file_name("min_lat.reborn")
+                .add_filter("Reborn Song (.reborn)", &["reborn"])
+                .add_filter("JSON (.json)", &["json"])
+                .save_file()
+        };
+
+        if let Some(path) = target {
+            match save_song(&path, &self.params) {
+                Ok(msg) => {
+                    self.current_file = Some(path);
+                    self.status_text = Some((msg, false));
+                }
+                Err(err) => {
+                    self.status_text = Some((err, true));
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for RebornApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.params.seq.playing {
+            ctx.request_repaint();
+        }
+
+        // Drain recorded bar & automation events
+        if let Ok(mut events) = self.shared.recorded_events.try_lock() {
+            if !events.is_empty() {
+                self.params.seq.song_bars.extend(events.drain(..));
+            }
+        }
+        if let Ok(mut auto) = self.shared.recorded_automation.try_lock() {
+            if !auto.is_empty() {
+                self.params.seq.song_automation.extend(auto.drain(..));
+            }
+        }
+
+        // Live-animate knobs during SONG playback
+        if self.params.seq.playing && self.params.seq.song_mode && !self.params.seq.recording {
+            if let Ok(pc) = self.shared.playback_controls.try_lock() {
+                if let Some(snap) = pc.as_ref() {
+                    self.params.apply_controls(snap);
+                }
+            }
+        }
+
+        let current_step = self.shared.current_step.load(Ordering::Relaxed);
+        let current_bar = self.shared.current_bar.load(Ordering::Relaxed);
+        let active_patterns = [
+            self.shared.active_patterns[0].load(Ordering::Relaxed),
+            self.shared.active_patterns[1].load(Ordering::Relaxed),
+            self.shared.active_patterns[2].load(Ordering::Relaxed),
+            self.shared.active_patterns[3].load(Ordering::Relaxed),
+        ];
+        let peak = self.shared.get_peak();
+
+        let mut pending_all_switch: Option<usize> = None;
+        let mut pending_unit_switch: Option<(usize, usize)> = None;
+
+        // === TOP TRANSPORT BAR (ReBirth brushed steel header) ===
+        egui::TopBottomPanel::top("rebirth_transport")
+            .frame(Frame::none().fill(STEEL_TOP).inner_margin(Margin::symmetric(8.0, 5.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // Shuffle
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("SHUFFLE").size(9.0).strong().color(Color32::WHITE));
+                        ui.add(
+                            egui::Slider::new(&mut self.params.seq.swing, 0.0..=0.75)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                    });
+
+                    ui.separator();
+
+                    // Tempo with - [LED] +
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("TEMPO").size(9.0).strong().color(Color32::WHITE));
+                        ui.horizontal(|ui| {
+                            if ui.small_button("-").clicked() {
+                                self.params.seq.bpm = (self.params.seq.bpm - 1.0).max(60.0);
+                            }
+                            led_display(ui, &format!("{:03.0}", self.params.seq.bpm), 46.0, 22.0);
+                            if ui.small_button("+").clicked() {
+                                self.params.seq.bpm = (self.params.seq.bpm + 1.0).min(200.0);
+                            }
+                        });
+                    });
+
+                    ui.separator();
+
+                    // Pattern / Song Mode toggle
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("MODE").size(9.0).strong().color(Color32::WHITE));
+                        ui.horizontal(|ui| {
+                            let pat_col = if !self.params.seq.song_mode {
+                                Color32::from_rgb(235, 195, 50)
+                            } else {
+                                Color32::from_rgb(55, 62, 72)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("PAT").size(10.0).color(
+                                        if !self.params.seq.song_mode {
+                                            INK_DARK
+                                        } else {
+                                            Color32::WHITE
+                                        },
+                                    ))
+                                    .fill(pat_col),
+                                )
+                                .clicked()
+                            {
+                                self.params.seq.song_mode = false;
+                            }
+                            let song_col = if self.params.seq.song_mode {
+                                Color32::from_rgb(235, 195, 50)
+                            } else {
+                                Color32::from_rgb(55, 62, 72)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("SONG").size(10.0).color(
+                                        if self.params.seq.song_mode {
+                                            INK_DARK
+                                        } else {
+                                            Color32::WHITE
+                                        },
+                                    ))
+                                    .fill(song_col),
+                                )
+                                .clicked()
+                            {
+                                self.params.seq.song_mode = true;
+                            }
+                        });
+                    });
+
+                    ui.separator();
+
+                    // Transport: PLAY | STOP | REC (ASCII/supported labels — no missing glyphs!)
+                    let play_fill = if self.params.seq.playing {
+                        Color32::from_rgb(46, 170, 72)
+                    } else {
+                        Color32::from_rgb(60, 68, 80)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("PLAY").strong().size(11.0).color(Color32::WHITE))
+                                .min_size(Vec2::new(46.0, 28.0))
+                                .fill(play_fill),
+                        )
+                        .clicked()
+                    {
+                        if !self.params.seq.playing {
+                            if self.params.seq.song_mode {
+                                if let Some(init) = self.params.seq.song_initial_controls.clone() {
+                                    self.params.apply_controls(&init);
+                                }
+                            }
+                            self.params.seq.playing = true;
+                        }
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("STOP").strong().size(11.0).color(Color32::WHITE))
+                                .min_size(Vec2::new(46.0, 28.0))
+                                .fill(Color32::from_rgb(60, 68, 80)),
+                        )
+                        .clicked()
+                    {
+                        self.params.seq.playing = false;
+                        if self.params.seq.recording {
+                            self.params.seq.recording = false;
+                            if let Some(init) = self.params.seq.song_initial_controls.clone() {
+                                self.params.apply_controls(&init);
+                            }
+                            if !self.params.seq.song_bars.is_empty() {
+                                self.params.seq.song_mode = true;
+                                self.status_text = Some((
+                                    format!(
+                                        "Låt inspelad ({} takter + reglage) - reglage återställda!",
+                                        self.params.seq.song_bars.len()
+                                    ),
+                                    false,
+                                ));
+                            }
+                        } else if self.params.seq.song_mode {
+                            if let Some(init) = self.params.seq.song_initial_controls.clone() {
+                                self.params.apply_controls(&init);
+                            }
+                        }
+                    }
+
+                    let rec_fill = if self.params.seq.recording {
+                        Color32::from_rgb(225, 35, 35)
+                    } else {
+                        Color32::from_rgb(92, 42, 46)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("REC")
+                                    .strong()
+                                    .size(11.0)
+                                    .color(if self.params.seq.recording {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(255, 175, 175)
+                                    }),
+                            )
+                            .min_size(Vec2::new(42.0, 28.0))
+                            .fill(rec_fill),
+                        )
+                        .on_hover_text("Spela in låt (patterns + reglage)")
+                        .clicked()
+                    {
+                        if self.params.seq.recording {
+                            self.params.seq.recording = false;
+                            self.params.seq.playing = false;
+                            if let Some(init) = self.params.seq.song_initial_controls.clone() {
+                                self.params.apply_controls(&init);
+                            }
+                            if !self.params.seq.song_bars.is_empty() {
+                                self.params.seq.song_mode = true;
+                                self.status_text = Some((
+                                    format!(
+                                        "Låt inspelad ({} takter + reglage) - reglage återställda!",
+                                        self.params.seq.song_bars.len()
+                                    ),
+                                    false,
+                                ));
+                            }
+                        } else {
+                            self.params.seq.song_bars.clear();
+                            self.params.seq.song_automation.clear();
+                            self.params.seq.song_initial_controls =
+                                Some(self.params.capture_controls());
+                            if let Ok(mut ev) = self.shared.recorded_events.try_lock() {
+                                ev.clear();
+                            }
+                            if let Ok(mut auto) = self.shared.recorded_automation.try_lock() {
+                                auto.clear();
+                            }
+                            self.params.seq.song_mode = false;
+                            self.params.seq.recording = true;
+                            self.params.seq.playing = true;
+                            self.status_text = Some((
+                                "REC: Byt patterns (A1-B4) och vrid på rattar live, tryck STOP när du är klar!".to_string(),
+                                false,
+                            ));
+                        }
+                    }
+
+                    ui.separator();
+
+                    // BAR LED Display
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("BAR").size(9.0).strong().color(Color32::WHITE));
+                        let bar_num = if self.params.seq.playing {
+                            if self.params.seq.song_mode && !self.params.seq.song_bars.is_empty() {
+                                (current_bar % self.params.seq.song_bars.len()) + 1
+                            } else {
+                                current_bar + 1
+                            }
+                        } else {
+                            1
+                        };
+                        led_display(ui, &format!("{bar_num:03}"), 44.0, 22.0);
+                    });
+
+                    ui.separator();
+
+                    // File & Reset buttons (clean ASCII text)
+                    if ui.button("Öppna").on_hover_text("Öppna .rbs eller .reborn").clicked() {
+                        self.handle_open();
+                    }
+                    if ui.button("Spara").clicked() {
+                        self.handle_save(false);
+                    }
+                    if ui.button("Spara som").clicked() {
+                        self.handle_save(true);
+                    }
+                    if ui
+                        .button("Reset reglage")
+                        .on_hover_text("Återställ alla reglage till ursprungsläge")
+                        .clicked()
+                    {
+                        self.params.reset_controls();
+                        self.status_text = Some((
+                            "Återställde alla reglage till ursprungsläge".to_string(),
+                            false,
+                        ));
+                    }
+
+                    // Compact right-aligned ReBorn RB-338 logo badge
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        Frame::none()
+                            .fill(Color32::from_rgb(54, 64, 78))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(138, 150, 166)))
+                            .rounding(Rounding::same(3.0))
+                            .inner_margin(Margin::symmetric(10.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(86.0);
+                                    ui.label(
+                                        RichText::new("ReBorn")
+                                            .strong()
+                                            .size(15.0)
+                                            .color(Color32::from_rgb(240, 244, 250)),
+                                    );
+                                    ui.label(
+                                        RichText::new("RB-338")
+                                            .strong()
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(180, 195, 215)),
+                                    );
+                                });
+                            });
+                    });
+                });
+
+                ui.add_space(3.0);
+
+                // Row 2: Global Pattern Bank + LINK/INDEP toggle + Copy / Paste / Clear + Status
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PATTERN:").strong().size(10.5).color(Color32::WHITE));
+                    for i in 0..NUM_PATTERNS {
+                        let is_sel = self.params.seq.current_pattern == i;
+                        let fill = if is_sel {
+                            HEADER_RED
+                        } else {
+                            Color32::from_rgb(55, 62, 74)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(PATTERN_NAMES[i])
+                                        .size(10.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(fill),
+                            )
+                            .clicked()
+                        {
+                            pending_all_switch = Some(i);
+                        }
+                    }
+
+                    ui.separator();
+                    let link_on = self.params.seq.link_patterns;
+                    let link_col = if link_on {
+                        Color32::from_rgb(55, 160, 95)
+                    } else {
+                        Color32::from_rgb(215, 155, 45)
+                    };
+                    let link_txt = if link_on { "LINK" } else { "INDEP" };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(link_txt).strong().size(10.0).color(INK_DARK))
+                                .fill(link_col),
+                        )
+                        .on_hover_text(
+                            "LINK: alla 4 maskiner följer samma pattern | INDEP: varje maskin väljer eget pattern",
+                        )
+                        .clicked()
+                    {
+                        self.params.seq.link_patterns = !self.params.seq.link_patterns;
+                        if self.params.seq.link_patterns {
+                            let p = self.params.seq.current_pattern;
+                            self.params.seq.unit_patterns = [p; 4];
+                            self.status_text = Some((
+                                "Pattern-läge: LINK (alla maskiner följer varandra)".to_string(),
+                                false,
+                            ));
+                        } else {
+                            self.status_text = Some((
+                                "Pattern-läge: INDEP (varje maskin har egna patterns)".to_string(),
+                                false,
+                            ));
+                        }
+                    }
+
+                    ui.separator();
+                    if ui
+                        .small_button("Copy")
+                        .on_hover_text("Kopiera hela nuvarande pattern + rattlägen")
+                        .clicked()
+                    {
+                        let idx = self.params.seq.current_pattern;
+                        self.params.seq.patterns[idx].controls = self.params.capture_controls();
+                        self.pattern_clipboard = Some(self.params.seq.patterns[idx].clone());
+                        self.status_text = Some((
+                            format!("Kopierade hela pattern {} (inkl. reglage)", PATTERN_NAMES[idx]),
+                            false,
+                        ));
+                    }
+                    if ui
+                        .add_enabled(
+                            self.pattern_clipboard.is_some(),
+                            egui::Button::new("Paste").small(),
+                        )
+                        .on_hover_text("Klistra in kopierat pattern + rattlägen")
+                        .clicked()
+                    {
+                        if let Some(copied) = &self.pattern_clipboard {
+                            let idx = self.params.seq.current_pattern;
+                            self.params.seq.patterns[idx] = copied.clone();
+                            self.params.apply_controls(&copied.controls);
+                            self.status_text = Some((
+                                format!("Klistrade in pattern + reglage i {}", PATTERN_NAMES[idx]),
+                                false,
+                            ));
+                        }
+                    }
+                    if ui.small_button("Clear").clicked() {
+                        let idx = self.params.seq.current_pattern;
+                        self.params.seq.patterns[idx] = Pattern::default();
+                        self.params.reset_controls();
+                        self.status_text = Some((
+                            format!("Rensade pattern {}", PATTERN_NAMES[idx]),
+                            false,
+                        ));
+                    }
+
+                    if let Some((msg, is_err)) = &self.status_text {
+                        ui.separator();
+                        let col = if *is_err {
+                            Color32::from_rgb(255, 110, 110)
+                        } else {
+                            Color32::from_rgb(215, 235, 210)
+                        };
+                        ui.label(RichText::new(msg).size(11.0).color(col));
+                    }
+                });
+
+                // Song timeline strip
+                if self.params.seq.recording || !self.params.seq.song_bars.is_empty() {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        let header_col = if self.params.seq.recording {
+                            Color32::from_rgb(255, 95, 95)
+                        } else {
+                            Color32::from_rgb(255, 215, 85)
+                        };
+                        ui.label(
+                            RichText::new(format!("SONG ({} takter):", self.params.seq.song_bars.len()))
+                                .strong()
+                                .size(10.5)
+                                .color(header_col),
+                        );
+
+                        egui::ScrollArea::horizontal()
+                            .id_salt("song_timeline")
+                            .max_width(ui.available_width() - 85.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let mut remove_idx: Option<usize> = None;
+                                    let bar_count = self.params.seq.song_bars.len();
+                                    for (b_idx, bar_pats) in
+                                        self.params.seq.song_bars.iter_mut().enumerate()
+                                    {
+                                        let is_playing_bar = self.params.seq.playing
+                                            && self.params.seq.song_mode
+                                            && !self.params.seq.recording
+                                            && bar_count > 0
+                                            && (current_bar % bar_count) == b_idx;
+                                        let is_rec_latest = self.params.seq.recording
+                                            && b_idx + 1 == bar_count;
+                                        let fill = if is_rec_latest {
+                                            Color32::from_rgb(215, 45, 45)
+                                        } else if is_playing_bar {
+                                            Color32::from_rgb(55, 175, 85)
+                                        } else {
+                                            Color32::from_rgb(48, 54, 64)
+                                        };
+                                        let all_same = bar_pats[0] == bar_pats[1]
+                                            && bar_pats[1] == bar_pats[2]
+                                            && bar_pats[2] == bar_pats[3];
+                                        let label = if all_same {
+                                            format!(
+                                                "{}:{}",
+                                                b_idx + 1,
+                                                PATTERN_NAMES[bar_pats[0].min(NUM_PATTERNS - 1)]
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}:{}/{}/{}/{}",
+                                                b_idx + 1,
+                                                PATTERN_NAMES[bar_pats[0].min(NUM_PATTERNS - 1)],
+                                                PATTERN_NAMES[bar_pats[1].min(NUM_PATTERNS - 1)],
+                                                PATTERN_NAMES[bar_pats[2].min(NUM_PATTERNS - 1)],
+                                                PATTERN_NAMES[bar_pats[3].min(NUM_PATTERNS - 1)],
+                                            )
+                                        };
+                                        let resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(label)
+                                                        .size(10.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .fill(fill),
+                                            )
+                                            .on_hover_text(
+                                                "Vänsterklick: byt pattern | Högerklick: ta bort",
+                                            );
+                                        if resp.clicked() {
+                                            let next = (bar_pats[0] + 1) % NUM_PATTERNS;
+                                            *bar_pats = [next; 4];
+                                        }
+                                        if resp.secondary_clicked() {
+                                            remove_idx = Some(b_idx);
+                                        }
+                                    }
+                                    if let Some(idx) = remove_idx {
+                                        self.params.seq.song_bars.remove(idx);
+                                    }
+                                });
+                            });
+
+                        if ui.small_button("Clear Song").clicked() {
+                            self.params.seq.song_bars.clear();
+                            self.params.seq.song_automation.clear();
+                            self.params.seq.song_initial_controls = None;
+                            self.params.seq.song_mode = false;
+                            self.status_text = Some(("Rensade inspelad låt".to_string(), false));
+                        }
+                    });
+                }
+
+                if let Some(err) = &self.audio_error {
+                    ui.colored_label(Color32::RED, format!("Audio Error: {err}"));
+                }
+            });
+
+        // === RIGHT COLUMN: MASTER + PCF + DELAY + DIST ===
+        egui::SidePanel::right("rebirth_master_fx")
+            .resizable(false)
+            .exact_width(188.0)
+            .frame(Frame::none().fill(STEEL_DARK).inner_margin(Margin::same(6.0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    section_header(ui, "MASTER", HEADER_GREEN, false);
+                    ui.add_space(4.0);
+                    ui.horizontal_top(|ui| {
+                        ui.add_space(44.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(5.0);
+                            draw_led_vu(ui, peak, 95.0);
+                        });
+                        ui.add_space(10.0);
+                        vertical_fader(
+                            ui,
+                            &mut self.params.seq.master_volume,
+                            0.0..=1.2,
+                            0.8,
+                            "LEVEL",
+                            105.0,
+                        );
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.add_space(5.0);
+                            draw_led_vu(ui, peak * 0.96, 95.0);
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    section_header(ui, "PCF", HEADER_BLUE, true);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(28.0);
+                        ui.selectable_value(&mut self.params.pcf.mode, PcfMode::Bandpass, "BP");
+                        ui.selectable_value(&mut self.params.pcf.mode, PcfMode::Lowpass, "LP");
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(26.0);
+                        vertical_fader(ui, &mut self.params.pcf.cutoff, 0.0..=1.0, 0.55, "FREQ", 72.0);
+                        ui.add_space(22.0);
+                        vertical_fader(ui, &mut self.params.pcf.resonance, 0.0..=1.0, 0.5, "Q", 72.0);
+                    });
+
+                    ui.add_space(8.0);
+
+                    section_header(ui, "DELAY", HEADER_BLUE, true);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(42.0);
+                        led_display(ui, &format!("{:03.0}ms", self.params.delay.time_ms), 78.0, 22.0);
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        rotary_knob(
+                            ui,
+                            &mut self.params.delay.time_ms,
+                            40.0..=800.0,
+                            280.0,
+                            "TIME",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            30.0,
+                        );
+                        rotary_knob(
+                            ui,
+                            &mut self.params.delay.feedback,
+                            0.0..=0.85,
+                            0.42,
+                            "F.BACK",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            30.0,
+                        );
+                        rotary_knob(
+                            ui,
+                            &mut self.params.delay.level,
+                            0.0..=1.0,
+                            0.55,
+                            "LEVEL",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            30.0,
+                        );
+                    });
+
+                    ui.add_space(8.0);
+
+                    section_header(ui, "DIST", HEADER_BLUE, true);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        rotary_knob(
+                            ui,
+                            &mut self.params.distortion.amount,
+                            0.0..=1.0,
+                            0.45,
+                            "AMOUNT",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            34.0,
+                        );
+                        ui.add_space(14.0);
+                        rotary_knob(
+                            ui,
+                            &mut self.params.distortion.shape,
+                            0.0..=1.0,
+                            0.5,
+                            "SHAPE",
+                            KNOB_DARK,
+                            Color32::WHITE,
+                            34.0,
+                        );
+                    });
+                });
+            });
+
+        // === MAIN RACK: 4 STACKED HARDWARE UNITS (each = [PATTERN] [FACEPLATE] [MIX]) ===
+        egui::CentralPanel::default()
+            .frame(Frame::none().fill(Color32::from_rgb(24, 26, 30)).inner_margin(Margin::same(4.0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    let in_song_play = self.params.seq.playing
+                        && self.params.seq.song_mode
+                        && !self.params.seq.recording
+                        && !self.params.seq.song_bars.is_empty();
+
+                    let unit_pats = if in_song_play {
+                        [
+                            active_patterns[0].min(NUM_PATTERNS - 1),
+                            active_patterns[1].min(NUM_PATTERNS - 1),
+                            active_patterns[2].min(NUM_PATTERNS - 1),
+                            active_patterns[3].min(NUM_PATTERNS - 1),
+                        ]
+                    } else {
+                        [
+                            self.params.seq.unit_patterns[0].min(NUM_PATTERNS - 1),
+                            self.params.seq.unit_patterns[1].min(NUM_PATTERNS - 1),
+                            self.params.seq.unit_patterns[2].min(NUM_PATTERNS - 1),
+                            self.params.seq.unit_patterns[3].min(NUM_PATTERNS - 1),
+                        ]
+                    };
+
+                    // Compute exact shared faceplate width so all 4 units & MIX strips align pixel-perfectly!
+                    let total_w = ui.available_width();
+                    let faceplate_w = (total_w - PAT_COL_W - MIX_COL_W - 44.0).max(560.0);
+
+                    // 1. TB-303 #1
+                    ui.push_id("unit_tb303_1", |ui| {
+                        if let Some(p) = draw_tb303_rack_unit(
+                            ui,
+                            "TB-303 #1",
+                            faceplate_w,
+                            unit_pats[0],
+                            &mut self.params.tb303_1,
+                            &mut self.params.seq.patterns[unit_pats[0]].tb303_1,
+                            &mut self.tb303_clipboard,
+                            &mut self.status_text,
+                            current_step,
+                            self.params.seq.playing,
+                        ) {
+                            pending_unit_switch = Some((0, p));
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    // 2. TB-303 #2
+                    ui.push_id("unit_tb303_2", |ui| {
+                        if let Some(p) = draw_tb303_rack_unit(
+                            ui,
+                            "TB-303 #2",
+                            faceplate_w,
+                            unit_pats[1],
+                            &mut self.params.tb303_2,
+                            &mut self.params.seq.patterns[unit_pats[1]].tb303_2,
+                            &mut self.tb303_clipboard,
+                            &mut self.status_text,
+                            current_step,
+                            self.params.seq.playing,
+                        ) {
+                            pending_unit_switch = Some((1, p));
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    // 3. TR-808
+                    ui.push_id("unit_tr808", |ui| {
+                        if let Some(p) = draw_tr808_rack_unit(
+                            ui,
+                            faceplate_w,
+                            unit_pats[2],
+                            &mut self.params.tr808,
+                            &mut self.params.seq.patterns[unit_pats[2]].tr808,
+                            &mut self.selected_808_voice,
+                            &mut self.drum_clipboard,
+                            &mut self.status_text,
+                            current_step,
+                            self.params.seq.playing,
+                        ) {
+                            pending_unit_switch = Some((2, p));
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    // 4. TR-909
+                    ui.push_id("unit_tr909", |ui| {
+                        if let Some(p) = draw_tr909_rack_unit(
+                            ui,
+                            faceplate_w,
+                            unit_pats[3],
+                            &mut self.params.tr909,
+                            &mut self.params.seq.patterns[unit_pats[3]].tr909,
+                            &mut self.selected_909_voice,
+                            &mut self.drum_clipboard,
+                            &mut self.status_text,
+                            current_step,
+                            self.params.seq.playing,
+                        ) {
+                            pending_unit_switch = Some((3, p));
+                        }
+                    });
+                });
+            });
+
+        if let Some(target_pat) = pending_all_switch {
+            self.switch_all_patterns(target_pat);
+        } else if let Some((unit, target_pat)) = pending_unit_switch {
+            self.switch_unit_pattern(unit, target_pat);
+        }
+
+        // Keep each unit's active pattern controls synced when not playing back recorded song automation
+        if !(self.params.seq.playing && self.params.seq.song_mode && !self.params.seq.recording) {
+            if self.params.seq.link_patterns {
+                let idx = self.params.seq.current_pattern;
+                self.params.seq.patterns[idx].controls = self.params.capture_controls();
+            } else {
+                let u = self.params.seq.unit_patterns;
+                self.params.seq.patterns[u[0]].controls.tb303_1 = self.params.tb303_1;
+                self.params.seq.patterns[u[1]].controls.tb303_2 = self.params.tb303_2;
+                self.params.seq.patterns[u[2]].controls.tr808 = self.params.tr808;
+                self.params.seq.patterns[u[3]].controls.tr909 = self.params.tr909;
+            }
+        }
+
+        self.sync_to_audio();
+    }
+}
+
+fn section_header(ui: &mut Ui, title: &str, bg: Color32, with_red_led: bool) {
+    Frame::none()
+        .fill(bg)
+        .rounding(Rounding::same(2.0))
+        .inner_margin(Margin::symmetric(6.0, 2.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if with_red_led {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 8.0), egui::Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, Color32::from_rgb(245, 55, 45));
+                }
+                ui.label(RichText::new(title).strong().size(10.5).color(Color32::WHITE));
+            });
+        });
+}
+
+fn draw_led_vu(ui: &mut Ui, level: f32, height: f32) {
+    let segs = 12;
+    let w = 10.0_f32;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 1.5, Color32::from_rgb(18, 20, 24));
+    let seg_h = (height - 4.0) / segs as f32;
+    let lit_count = (level.clamp(0.0, 1.0) * segs as f32).round() as usize;
+    for i in 0..segs {
+        let from_bottom = segs - 1 - i;
+        let lit = from_bottom < lit_count;
+        let col = if from_bottom >= segs - 2 {
+            if lit { Color32::from_rgb(245, 45, 40) } else { Color32::from_rgb(55, 22, 22) }
+        } else if from_bottom >= segs - 5 {
+            if lit { Color32::from_rgb(245, 200, 40) } else { Color32::from_rgb(55, 48, 22) }
+        } else if lit {
+            Color32::from_rgb(55, 225, 85)
+        } else {
+            Color32::from_rgb(22, 50, 28)
+        };
+        let r = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 2.0, rect.top() + 2.0 + i as f32 * seg_h),
+            Vec2::new(w - 4.0, (seg_h - 1.5).max(2.0)),
+        );
+        painter.rect_filled(r, 1.0, col);
+    }
+}
+
+/// Classic ReBirth left-side red PATTERN selector block on every hardware unit
+fn draw_unit_pattern_strip(ui: &mut Ui, active_pat: usize) -> Option<usize> {
+    let mut clicked = None;
+    Frame::none()
+        .fill(STEEL_PAT)
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 58)))
+        .inner_margin(Margin::same(5.0))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(PAT_COL_W - 10.0);
+                section_header(ui, "PATTERN", HEADER_RED, false);
+                ui.add_space(5.0);
+
+                // Row A: A1..A4
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for i in 0..4 {
+                        let sel = active_pat == i;
+                        let fill = if sel {
+                            HEADER_RED
+                        } else {
+                            Color32::from_rgb(155, 162, 172)
+                        };
+                        let txt = if sel { Color32::WHITE } else { INK_DARK };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(PATTERN_NAMES[i]).strong().size(9.5).color(txt),
+                                )
+                                .min_size(Vec2::new(22.0, 22.0))
+                                .fill(fill),
+                            )
+                            .clicked()
+                        {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+
+                ui.add_space(2.0);
+
+                // Row B: B1..B4
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for i in 4..8 {
+                        let sel = active_pat == i;
+                        let fill = if sel {
+                            HEADER_RED
+                        } else {
+                            Color32::from_rgb(155, 162, 172)
+                        };
+                        let txt = if sel { Color32::WHITE } else { INK_DARK };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(PATTERN_NAMES[i]).strong().size(9.5).color(txt),
+                                )
+                                .min_size(Vec2::new(22.0, 22.0))
+                                .fill(fill),
+                            )
+                            .clicked()
+                        {
+                            clicked = Some(i);
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Bank A / B indicator
+                ui.horizontal(|ui| {
+                    let is_a = active_pat < 4;
+                    let a_col = if is_a { HEADER_RED } else { Color32::from_rgb(100, 108, 118) };
+                    let b_col = if !is_a { HEADER_RED } else { Color32::from_rgb(100, 108, 118) };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("A").strong().size(10.0).color(Color32::WHITE))
+                                .min_size(Vec2::new(43.0, 18.0))
+                                .fill(a_col),
+                        )
+                        .clicked()
+                    {
+                        clicked = Some(active_pat % 4);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("B").strong().size(10.0).color(Color32::WHITE))
+                                .min_size(Vec2::new(43.0, 18.0))
+                                .fill(b_col),
+                        )
+                        .clicked()
+                    {
+                        clicked = Some(4 + (active_pat % 4));
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("STEPS").size(8.5).color(Color32::from_rgb(205, 212, 222)));
+                    led_display(ui, "16", 34.0, 18.0);
+                });
+            });
+        });
+    clicked
+}
+
+/// Right-hand MIX strip attached to every hardware unit
+fn draw_unit_mix_strip(
+    ui: &mut Ui,
+    volume: &mut f32,
+    mute: &mut bool,
+    solo: &mut bool,
+    dist_send: &mut bool,
+    pcf_send: &mut bool,
+    delay_send: &mut bool,
+) {
+    Frame::none()
+        .fill(STEEL_MIX)
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 50, 58)))
+        .inner_margin(Margin::same(5.0))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(MIX_COL_W - 10.0);
+                section_header(ui, "MIX", HEADER_GREEN, false);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    vertical_fader(ui, volume, 0.0..=1.2, 0.8, "VOL", 104.0);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let m_col = if *mute {
+                                HEADER_RED
+                            } else {
+                                Color32::from_rgb(52, 58, 66)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("M").size(10.0).color(Color32::WHITE),
+                                    )
+                                    .min_size(Vec2::new(28.0, 20.0))
+                                    .fill(m_col),
+                                )
+                                .clicked()
+                            {
+                                *mute = !*mute;
+                            }
+                            let s_col = if *solo {
+                                Color32::from_rgb(225, 185, 40)
+                            } else {
+                                Color32::from_rgb(52, 58, 66)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("S").size(10.0).color(if *solo {
+                                            INK_DARK
+                                        } else {
+                                            Color32::WHITE
+                                        }),
+                                    )
+                                    .min_size(Vec2::new(28.0, 20.0))
+                                    .fill(s_col),
+                                )
+                                .clicked()
+                            {
+                                *solo = !*solo;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        for (label, flag) in
+                            [("DIST", dist_send), ("PCF", pcf_send), ("DELAY", delay_send)]
+                        {
+                            let col = if *flag {
+                                Color32::from_rgb(225, 232, 240)
+                            } else {
+                                Color32::from_rgb(62, 68, 78)
+                            };
+                            let txt = if *flag {
+                                INK_DARK
+                            } else {
+                                Color32::from_rgb(205, 212, 220)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(label).strong().size(9.5).color(txt),
+                                    )
+                                    .min_size(Vec2::new(58.0, 21.0))
+                                    .fill(col),
+                                )
+                                .clicked()
+                            {
+                                *flag = !*flag;
+                            }
+                        }
+                    });
+                });
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tb303_rack_unit(
+    ui: &mut Ui,
+    title: &str,
+    faceplate_w: f32,
+    active_pat: usize,
+    params: &mut Tb303Params,
+    steps: &mut [Tb303Step; NUM_STEPS],
+    clipboard: &mut Option<[Tb303Step; NUM_STEPS]>,
+    status_text: &mut Option<(String, bool)>,
+    current_step: usize,
+    playing: bool,
+) -> Option<usize> {
+    let mut clicked_pat = None;
+    let step_w = ((faceplate_w - 15.0 * 3.0 - 4.0) / 16.0).clamp(36.0, 76.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        clicked_pat = draw_unit_pattern_strip(ui, active_pat);
+
+        // Silver TB-303 Main Faceplate
+        Frame::none()
+            .fill(SILVER_303)
+            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(70, 74, 82)))
+            .inner_margin(Margin::symmetric(8.0, 6.0))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(faceplate_w);
+
+                    // Top Row: Title, Waveform, 6 knobs evenly spaced, Copy/Paste
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(title).strong().size(13.0).color(INK_DARK));
+                            ui.label(
+                                RichText::new("WAVEFORM")
+                                    .size(8.5)
+                                    .color(Color32::from_rgb(60, 64, 70)),
+                            );
+                            ui.horizontal(|ui| {
+                                let saw_on = params.waveform == Waveform::Saw;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("SAW").size(9.5).color(Color32::WHITE),
+                                        )
+                                        .fill(if saw_on {
+                                            HEADER_RED
+                                        } else {
+                                            Color32::from_rgb(75, 80, 88)
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    params.waveform = Waveform::Saw;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("SQR").size(9.5).color(Color32::WHITE),
+                                        )
+                                        .fill(if !saw_on {
+                                            HEADER_RED
+                                        } else {
+                                            Color32::from_rgb(75, 80, 88)
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    params.waveform = Waveform::Square;
+                                }
+                            });
+                        });
+
+                        let knob_gap = ((faceplate_w - 490.0) / 7.0).clamp(6.0, 38.0);
+                        ui.add_space(knob_gap);
+                        rotary_knob(ui, &mut params.tuning, -12.0..=12.0, 0.0, "TUNE", KNOB_DARK, INK_DARK, 30.0);
+                        ui.add_space(knob_gap);
+                        rotary_knob(ui, &mut params.cutoff, 0.0..=1.0, 0.38, "CUTOFF", KNOB_DARK, INK_DARK, 30.0);
+                        ui.add_space(knob_gap);
+                        rotary_knob(ui, &mut params.resonance, 0.0..=1.0, 0.65, "RESO", KNOB_DARK, INK_DARK, 30.0);
+                        ui.add_space(knob_gap);
+                        rotary_knob(ui, &mut params.env_mod, 0.0..=1.0, 0.62, "ENV.MOD", KNOB_DARK, INK_DARK, 30.0);
+                        ui.add_space(knob_gap);
+                        rotary_knob(ui, &mut params.decay, 0.0..=1.0, 0.45, "DECAY", KNOB_DARK, INK_DARK, 30.0);
+                        ui.add_space(knob_gap);
+                        rotary_knob(ui, &mut params.accent, 0.0..=1.0, 0.70, "ACCENT", KNOB_DARK, INK_DARK, 30.0);
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if ui
+                                .add_enabled(clipboard.is_some(), egui::Button::new("Paste").small())
+                                .clicked()
+                            {
+                                if let Some(c) = clipboard {
+                                    *steps = *c;
+                                    *status_text = Some((format!("Klistrade in i {title}"), false));
+                                }
+                            }
+                            if ui.small_button("Copy").clicked() {
+                                *clipboard = Some(*steps);
+                                *status_text = Some((format!("Kopierade {title}"), false));
+                            }
+                        });
+                    });
+
+                    ui.add_space(5.0);
+
+                    // Bottom Row: 16-step TB-303 sequencer stretched cleanly across full faceplate width
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        let half_w = (step_w - 1.0) * 0.5;
+                        for i in 0..NUM_STEPS {
+                            let is_now = playing && i == current_step;
+                            let step = &mut steps[i];
+                            ui.push_id(i, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                                    let (led_r, _) = ui.allocate_exact_size(
+                                        Vec2::new(step_w, 6.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let led_col = if is_now {
+                                        Color32::from_rgb(255, 235, 70)
+                                    } else if step.gate {
+                                        Color32::from_rgb(245, 42, 32)
+                                    } else {
+                                        Color32::from_rgb(90, 50, 48)
+                                    };
+                                    ui.painter().circle_filled(led_r.center(), 2.8, led_col);
+
+                                    let gate_col = if is_now {
+                                        Color32::from_rgb(255, 65, 45)
+                                    } else if step.gate {
+                                        Color32::from_rgb(242, 244, 248)
+                                    } else {
+                                        Color32::from_rgb(142, 148, 156)
+                                    };
+                                    let gate_txt = if is_now { Color32::WHITE } else { INK_DARK };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("{:02}", i + 1))
+                                                    .size(10.0)
+                                                    .color(gate_txt),
+                                            )
+                                            .min_size(Vec2::new(step_w, 17.0))
+                                            .fill(gate_col),
+                                        )
+                                        .on_hover_text("Klicka för att slå på/av steg (Gate)")
+                                        .clicked()
+                                    {
+                                        step.gate = !step.gate;
+                                    }
+
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 1.0;
+                                        let note_resp = ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(NOTE_NAMES[step.note as usize])
+                                                        .size(9.5)
+                                                        .color(Color32::WHITE),
+                                                )
+                                                .min_size(Vec2::new(half_w + 2.0, 16.0))
+                                                .fill(Color32::from_rgb(48, 52, 58)),
+                                            )
+                                            .on_hover_text("Vänsterklick: +1 halvton | Högerklick: -1 halvton");
+                                        if note_resp.clicked() {
+                                            step.note = (step.note + 1) % 12;
+                                        }
+                                        if note_resp.secondary_clicked() {
+                                            step.note = (step.note + 11) % 12;
+                                        }
+                                        let oct_str = match step.octave {
+                                            -1 => "-",
+                                            1 => "+",
+                                            _ => "0",
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(oct_str).size(9.5).color(INK_DARK),
+                                                )
+                                                .min_size(Vec2::new(half_w - 2.0, 16.0))
+                                                .fill(Color32::from_rgb(175, 180, 188)),
+                                            )
+                                            .on_hover_text("Oktav (-1 / 0 / +1)")
+                                            .clicked()
+                                        {
+                                            step.octave = match step.octave {
+                                                -1 => 0,
+                                                0 => 1,
+                                                _ => -1,
+                                            };
+                                        }
+                                    });
+
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 1.0;
+                                        let acc_col = if step.accent {
+                                            Color32::from_rgb(235, 130, 30)
+                                        } else {
+                                            Color32::from_rgb(112, 118, 126)
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("A").size(9.0).color(Color32::WHITE),
+                                                )
+                                                .min_size(Vec2::new(half_w, 14.0))
+                                                .fill(acc_col),
+                                            )
+                                            .on_hover_text("Accent")
+                                            .clicked()
+                                        {
+                                            step.accent = !step.accent;
+                                        }
+                                        let sld_col = if step.slide {
+                                            Color32::from_rgb(48, 135, 210)
+                                        } else {
+                                            Color32::from_rgb(112, 118, 126)
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("S").size(9.0).color(Color32::WHITE),
+                                                )
+                                                .min_size(Vec2::new(half_w, 14.0))
+                                                .fill(sld_col),
+                                            )
+                                            .on_hover_text("Slide (portamento)")
+                                            .clicked()
+                                        {
+                                            step.slide = !step.slide;
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                });
+            });
+
+        draw_unit_mix_strip(
+            ui,
+            &mut params.volume,
+            &mut params.mute,
+            &mut params.solo,
+            &mut params.dist_send,
+            &mut params.pcf_send,
+            &mut params.delay_send,
+        );
+    });
+
+    clicked_pat
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tr808_rack_unit(
+    ui: &mut Ui,
+    faceplate_w: f32,
+    active_pat: usize,
+    params: &mut DrumParams,
+    pattern: &mut DrumPattern,
+    selected_voice: &mut usize,
+    clipboard: &mut Option<DrumPattern>,
+    status_text: &mut Option<(String, bool)>,
+    current_step: usize,
+    playing: bool,
+) -> Option<usize> {
+    let mut clicked_pat = None;
+    let step_w = ((faceplate_w - 15.0 * 3.0 - 4.0) / 16.0).clamp(36.0, 76.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        clicked_pat = draw_unit_pattern_strip(ui, active_pat);
+
+        // Dark Charcoal TR-808 Faceplate
+        Frame::none()
+            .fill(CHARCOAL_808)
+            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(78, 70, 62)))
+            .inner_margin(Margin::symmetric(8.0, 6.0))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(faceplate_w);
+
+                    // Top Row: TR-808 title + 8 iconic RED-capped level knobs + Copy/Paste
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("TR-808")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(240, 125, 40)),
+                            );
+                            ui.label(
+                                RichText::new("RHYTHM\nCOMPOSER")
+                                    .size(8.5)
+                                    .color(INK_CREAM),
+                            );
+                        });
+                        let knob_gap = ((faceplate_w - 500.0) / 9.0).clamp(4.0, 28.0);
+                        for v in 0..NUM_DRUM_VOICES {
+                            ui.add_space(knob_gap);
+                            rotary_knob(
+                                ui,
+                                &mut params.voice_levels[v],
+                                0.0..=1.2,
+                                0.8,
+                                DRUM_NAMES[v],
+                                KNOB_RED_808,
+                                INK_CREAM,
+                                26.0,
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if ui
+                                .add_enabled(clipboard.is_some(), egui::Button::new("Paste").small())
+                                .clicked()
+                            {
+                                if let Some(c) = clipboard {
+                                    *pattern = c.clone();
+                                    *status_text = Some(("Klistrade in i TR-808".to_string(), false));
+                                }
+                            }
+                            if ui.small_button("Copy").clicked() {
+                                *clipboard = Some(pattern.clone());
+                                *status_text = Some(("Kopierade TR-808".to_string(), false));
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+
+                    // Voice selector row (classic cream/beige 808 instrument labels, clean ASCII)
+                    let voice_w = ((faceplate_w - 8.0 * 4.0) / 9.0).clamp(48.0, 96.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for v in 0..NUM_DRUM_VOICES {
+                            let is_sel = *selected_voice == v;
+                            let has_hits = pattern.steps[v].iter().any(|&b| b);
+                            let bg = if is_sel {
+                                Color32::from_rgb(245, 195, 55)
+                            } else if has_hits {
+                                Color32::from_rgb(225, 218, 196)
+                            } else {
+                                Color32::from_rgb(150, 145, 134)
+                            };
+                            let label = if has_hits {
+                                format!("* {}", DRUM_NAMES[v])
+                            } else {
+                                DRUM_NAMES[v].to_string()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(label).strong().size(10.0).color(INK_DARK),
+                                    )
+                                    .min_size(Vec2::new(voice_w, 18.0))
+                                    .fill(bg),
+                                )
+                                .clicked()
+                            {
+                                *selected_voice = v;
+                            }
+                        }
+                        let acc_sel = *selected_voice == NUM_DRUM_VOICES;
+                        let acc_hits = pattern.accent.iter().any(|&b| b);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if acc_hits { "* ACC" } else { "ACC" })
+                                        .strong()
+                                        .size(10.0)
+                                        .color(INK_DARK),
+                                )
+                                .min_size(Vec2::new(voice_w, 18.0))
+                                .fill(if acc_sel {
+                                    Color32::from_rgb(245, 195, 55)
+                                } else {
+                                    Color32::from_rgb(175, 170, 158)
+                                }),
+                            )
+                            .clicked()
+                        {
+                            *selected_voice = NUM_DRUM_VOICES;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+
+                    // Iconic 16-step 4-color TR-808 trigger buttons stretched cleanly across faceplate
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for s in 0..NUM_STEPS {
+                            let active = if *selected_voice < NUM_DRUM_VOICES {
+                                pattern.steps[*selected_voice][s]
+                            } else {
+                                pattern.accent[s]
+                            };
+                            let is_now = playing && s == current_step;
+
+                            let base_col = match s / 4 {
+                                0 => Color32::from_rgb(228, 68, 36),
+                                1 => Color32::from_rgb(238, 138, 36),
+                                2 => Color32::from_rgb(240, 208, 56),
+                                _ => Color32::from_rgb(236, 232, 220),
+                            };
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let (led_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(step_w, 7.0),
+                                    egui::Sense::hover(),
+                                );
+                                let led_col = if is_now {
+                                    Color32::from_rgb(255, 245, 90)
+                                } else if active {
+                                    Color32::from_rgb(255, 42, 32)
+                                } else {
+                                    Color32::from_rgb(60, 24, 22)
+                                };
+                                ui.painter().circle_filled(led_r.center(), 3.0, led_col);
+
+                                let btn_col = if active {
+                                    base_col
+                                } else {
+                                    Color32::from_rgb(
+                                        base_col.r() / 2 + 25,
+                                        base_col.g() / 2 + 25,
+                                        base_col.b() / 2 + 25,
+                                    )
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("{:02}", s + 1))
+                                                .size(9.5)
+                                                .color(INK_DARK),
+                                        )
+                                        .min_size(Vec2::new(step_w, 26.0))
+                                        .fill(btn_col),
+                                    )
+                                    .clicked()
+                                {
+                                    if *selected_voice < NUM_DRUM_VOICES {
+                                        pattern.steps[*selected_voice][s] = !active;
+                                    } else {
+                                        pattern.accent[s] = !active;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+
+        draw_unit_mix_strip(
+            ui,
+            &mut params.volume,
+            &mut params.mute,
+            &mut params.solo,
+            &mut params.dist_send,
+            &mut params.pcf_send,
+            &mut params.delay_send,
+        );
+    });
+
+    clicked_pat
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tr909_rack_unit(
+    ui: &mut Ui,
+    faceplate_w: f32,
+    active_pat: usize,
+    params: &mut DrumParams,
+    pattern: &mut DrumPattern,
+    selected_voice: &mut usize,
+    clipboard: &mut Option<DrumPattern>,
+    status_text: &mut Option<(String, bool)>,
+    current_step: usize,
+    playing: bool,
+) -> Option<usize> {
+    let mut clicked_pat = None;
+    let step_w = ((faceplate_w - 15.0 * 3.0 - 4.0) / 16.0).clamp(36.0, 76.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        clicked_pat = draw_unit_pattern_strip(ui, active_pat);
+
+        // Warm Light-Grey TR-909 Faceplate
+        Frame::none()
+            .fill(GREY_909)
+            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(90, 88, 82)))
+            .inner_margin(Margin::symmetric(8.0, 6.0))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(faceplate_w);
+
+                    // Top Row: TR-909 title + 8 dark-grey level knobs + Copy/Paste
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("TR-909")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(205, 85, 30)),
+                            );
+                            ui.label(
+                                RichText::new("RHYTHM\nCOMPOSER")
+                                    .size(8.5)
+                                    .color(INK_DARK),
+                            );
+                        });
+                        let knob_gap = ((faceplate_w - 500.0) / 9.0).clamp(4.0, 28.0);
+                        for v in 0..NUM_DRUM_VOICES {
+                            ui.add_space(knob_gap);
+                            rotary_knob(
+                                ui,
+                                &mut params.voice_levels[v],
+                                0.0..=1.2,
+                                0.8,
+                                DRUM_NAMES[v],
+                                KNOB_DARK,
+                                INK_DARK,
+                                26.0,
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if ui
+                                .add_enabled(clipboard.is_some(), egui::Button::new("Paste").small())
+                                .clicked()
+                            {
+                                if let Some(c) = clipboard {
+                                    *pattern = c.clone();
+                                    *status_text = Some(("Klistrade in i TR-909".to_string(), false));
+                                }
+                            }
+                            if ui.small_button("Copy").clicked() {
+                                *clipboard = Some(pattern.clone());
+                                *status_text = Some(("Kopierade TR-909".to_string(), false));
+                            }
+                        });
+                    });
+
+                    ui.add_space(4.0);
+
+                    // Voice selector row
+                    let voice_w = ((faceplate_w - 8.0 * 4.0) / 9.0).clamp(48.0, 96.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for v in 0..NUM_DRUM_VOICES {
+                            let is_sel = *selected_voice == v;
+                            let has_hits = pattern.steps[v].iter().any(|&b| b);
+                            let bg = if is_sel {
+                                Color32::from_rgb(215, 92, 35)
+                            } else if has_hits {
+                                Color32::from_rgb(80, 84, 90)
+                            } else {
+                                Color32::from_rgb(122, 124, 128)
+                            };
+                            let label = if has_hits {
+                                format!("* {}", DRUM_NAMES[v])
+                            } else {
+                                DRUM_NAMES[v].to_string()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .strong()
+                                            .size(10.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .min_size(Vec2::new(voice_w, 18.0))
+                                    .fill(bg),
+                                )
+                                .clicked()
+                            {
+                                *selected_voice = v;
+                            }
+                        }
+                        let acc_sel = *selected_voice == NUM_DRUM_VOICES;
+                        let acc_hits = pattern.accent.iter().any(|&b| b);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if acc_hits { "* ACC" } else { "ACC" })
+                                        .strong()
+                                        .size(10.0)
+                                        .color(Color32::WHITE),
+                                )
+                                .min_size(Vec2::new(voice_w, 18.0))
+                                .fill(if acc_sel {
+                                    Color32::from_rgb(215, 92, 35)
+                                } else {
+                                    Color32::from_rgb(96, 98, 104)
+                                }),
+                            )
+                            .clicked()
+                        {
+                            *selected_voice = NUM_DRUM_VOICES;
+                        }
+                    });
+
+                    ui.add_space(4.0);
+
+                    // Classic 16-step TR-909 rectangular grey keys stretched cleanly across faceplate
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        for s in 0..NUM_STEPS {
+                            let active = if *selected_voice < NUM_DRUM_VOICES {
+                                pattern.steps[*selected_voice][s]
+                            } else {
+                                pattern.accent[s]
+                            };
+                            let is_now = playing && s == current_step;
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let (led_r, _) = ui.allocate_exact_size(
+                                    Vec2::new(step_w, 7.0),
+                                    egui::Sense::hover(),
+                                );
+                                let led_col = if is_now {
+                                    Color32::from_rgb(255, 220, 60)
+                                } else if active {
+                                    Color32::from_rgb(255, 38, 30)
+                                } else {
+                                    Color32::from_rgb(80, 42, 40)
+                                };
+                                ui.painter().circle_filled(led_r.center(), 3.0, led_col);
+
+                                let btn_col = if active {
+                                    Color32::from_rgb(240, 238, 230)
+                                } else if s % 4 == 0 {
+                                    Color32::from_rgb(162, 158, 150)
+                                } else {
+                                    Color32::from_rgb(142, 138, 130)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("{:02}", s + 1))
+                                                .size(9.5)
+                                                .color(INK_DARK),
+                                        )
+                                        .min_size(Vec2::new(step_w, 26.0))
+                                        .fill(btn_col),
+                                    )
+                                    .clicked()
+                                {
+                                    if *selected_voice < NUM_DRUM_VOICES {
+                                        pattern.steps[*selected_voice][s] = !active;
+                                    } else {
+                                        pattern.accent[s] = !active;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+
+        draw_unit_mix_strip(
+            ui,
+            &mut params.volume,
+            &mut params.mute,
+            &mut params.solo,
+            &mut params.dist_send,
+            &mut params.pcf_send,
+            &mut params.delay_send,
+        );
+    });
+
+    clicked_pat
+}

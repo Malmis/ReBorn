@@ -1,0 +1,465 @@
+use crate::dsp::drums::{DrumMachine, DrumModel, DrumParams, NUM_DRUM_VOICES};
+use crate::dsp::effects::{
+    Delay, DelayParams, Distortion, DistortionParams, PcfFilter, PcfParams,
+};
+use crate::dsp::fast_tanh;
+use crate::dsp::tb303::{Tb303, Tb303Params};
+use crate::sequencer::{ControlSnapshot, SequencerState, NUM_STEPS};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RackParams {
+    pub tb303_1: Tb303Params,
+    pub tb303_2: Tb303Params,
+    pub tr808: DrumParams,
+    pub tr909: DrumParams,
+    pub distortion: DistortionParams,
+    pub delay: DelayParams,
+    pub pcf: PcfParams,
+    pub seq: SequencerState,
+}
+
+impl Default for RackParams {
+    fn default() -> Self {
+        let mut tb303_2 = Tb303Params::default();
+        tb303_2.cutoff = 0.52;
+        tb303_2.resonance = 0.72;
+        tb303_2.delay_send = true;
+
+        let mut tr808 = DrumParams::default();
+        tr808.volume = 0.72;
+
+        let mut tr909 = DrumParams::default();
+        tr909.volume = 0.85;
+
+        Self {
+            tb303_1: Tb303Params::default(),
+            tb303_2,
+            tr808,
+            tr909,
+            distortion: DistortionParams::default(),
+            delay: DelayParams::default(),
+            pcf: PcfParams::default(),
+            seq: SequencerState::default(),
+        }
+    }
+}
+
+impl RackParams {
+    pub fn capture_controls(&self) -> ControlSnapshot {
+        ControlSnapshot {
+            tb303_1: self.tb303_1,
+            tb303_2: self.tb303_2,
+            tr808: self.tr808,
+            tr909: self.tr909,
+            distortion: self.distortion,
+            delay: self.delay,
+            pcf: self.pcf,
+            swing: self.seq.swing,
+            master_volume: self.seq.master_volume,
+        }
+    }
+
+    pub fn apply_controls(&mut self, snap: &ControlSnapshot) {
+        self.tb303_1 = snap.tb303_1;
+        self.tb303_2 = snap.tb303_2;
+        self.tr808 = snap.tr808;
+        self.tr909 = snap.tr909;
+        self.distortion = snap.distortion;
+        self.delay = snap.delay;
+        self.pcf = snap.pcf;
+        self.seq.swing = snap.swing;
+        self.seq.master_volume = snap.master_volume;
+    }
+
+    pub fn reset_controls(&mut self) {
+        self.apply_controls(&ControlSnapshot::default());
+    }
+}
+
+pub struct SharedAudio {
+    pub params: Mutex<RackParams>,
+    pub current_step: AtomicUsize,
+    pub current_bar: AtomicUsize,
+    pub active_patterns: [AtomicUsize; 4],
+    pub recorded_events: Mutex<Vec<[usize; 4]>>,
+    pub recorded_automation: Mutex<Vec<ControlSnapshot>>,
+    pub playback_controls: Mutex<Option<ControlSnapshot>>,
+    pub peak_bits: AtomicU32,
+}
+
+impl SharedAudio {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            params: Mutex::new(RackParams::default()),
+            current_step: AtomicUsize::new(0),
+            current_bar: AtomicUsize::new(0),
+            active_patterns: [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ],
+            recorded_events: Mutex::new(Vec::new()),
+            recorded_automation: Mutex::new(Vec::new()),
+            playback_controls: Mutex::new(None),
+            peak_bits: AtomicU32::new(0.0_f32.to_bits()),
+        })
+    }
+
+    pub fn get_peak(&self) -> f32 {
+        f32::from_bits(self.peak_bits.load(Ordering::Relaxed))
+    }
+}
+
+struct AudioEngine {
+    sample_rate: f32,
+    tb303_1: Tb303,
+    tb303_2: Tb303,
+    tr808: DrumMachine,
+    tr909: DrumMachine,
+    distortion: Distortion,
+    delay: Delay,
+    pcf: PcfFilter,
+
+    // Sequencer clock
+    sample_counter: f64,
+    step_idx: usize,
+    bar_idx: usize,
+    was_playing: bool,
+}
+
+impl AudioEngine {
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            sample_rate,
+            tb303_1: Tb303::new(sample_rate),
+            tb303_2: Tb303::new(sample_rate),
+            tr808: DrumMachine::new(DrumModel::Tr808, sample_rate),
+            tr909: DrumMachine::new(DrumModel::Tr909, sample_rate),
+            distortion: Distortion::new(),
+            delay: Delay::new(sample_rate),
+            pcf: PcfFilter::new(sample_rate),
+            sample_counter: 0.0,
+            step_idx: 0,
+            bar_idx: 0,
+            was_playing: false,
+        }
+    }
+
+    fn resolve_patterns(&self, params: &RackParams) -> [usize; 4] {
+        let max_p = params.seq.patterns.len() - 1;
+        if params.seq.song_mode && !params.seq.recording && !params.seq.song_bars.is_empty() {
+            let idx = self.bar_idx % params.seq.song_bars.len();
+            let bar = params.seq.song_bars[idx];
+            [
+                bar[0].min(max_p),
+                bar[1].min(max_p),
+                bar[2].min(max_p),
+                bar[3].min(max_p),
+            ]
+        } else {
+            [
+                params.seq.unit_patterns[0].min(max_p),
+                params.seq.unit_patterns[1].min(max_p),
+                params.seq.unit_patterns[2].min(max_p),
+                params.seq.unit_patterns[3].min(max_p),
+            ]
+        }
+    }
+
+    fn trigger_step(&mut self, step: usize, params: &RackParams, shared: &SharedAudio) {
+        let pats = self.resolve_patterns(params);
+        for u in 0..4 {
+            shared.active_patterns[u].store(pats[u], Ordering::Relaxed);
+        }
+
+        // TB-303 #1
+        let s1 = params.seq.patterns[pats[0]].tb303_1[step];
+        if s1.gate {
+            self.tb303_1.trigger(s1.midi_note(), s1.accent, s1.slide);
+        } else {
+            self.tb303_1.release();
+        }
+
+        // TB-303 #2
+        let s2 = params.seq.patterns[pats[1]].tb303_2[step];
+        if s2.gate {
+            self.tb303_2.trigger(s2.midi_note(), s2.accent, s2.slide);
+        } else {
+            self.tb303_2.release();
+        }
+
+        // TR-808
+        let p808 = &params.seq.patterns[pats[2]].tr808;
+        let acc808 = p808.accent[step];
+        for v in 0..NUM_DRUM_VOICES {
+            if p808.steps[v][step] {
+                self.tr808.trigger(v, acc808);
+            }
+        }
+
+        // TR-909
+        let p909 = &params.seq.patterns[pats[3]].tr909;
+        let acc909 = p909.accent[step];
+        for v in 0..NUM_DRUM_VOICES {
+            if p909.steps[v][step] {
+                self.tr909.trigger(v, acc909);
+            }
+        }
+    }
+
+    fn record_bar_if_needed(&self, params: &RackParams, shared: &SharedAudio) {
+        if params.seq.recording {
+            if let Ok(mut ev) = shared.recorded_events.try_lock() {
+                ev.push(params.seq.unit_patterns);
+            }
+        }
+    }
+
+    fn record_step_automation(&self, params: &RackParams, shared: &SharedAudio) {
+        if params.seq.recording {
+            if let Ok(mut auto) = shared.recorded_automation.try_lock() {
+                auto.push(params.capture_controls());
+            }
+        }
+    }
+
+    fn active_controls(&self, params: &RackParams) -> ControlSnapshot {
+        if params.seq.playing
+            && params.seq.song_mode
+            && !params.seq.recording
+            && !params.seq.song_automation.is_empty()
+        {
+            let total_bars = params.seq.song_bars.len().max(1);
+            let bar = self.bar_idx % total_bars;
+            let global_step = bar * NUM_STEPS + self.step_idx;
+            let idx = global_step.min(params.seq.song_automation.len() - 1);
+            params.seq.song_automation[idx].clone()
+        } else {
+            params.capture_controls()
+        }
+    }
+
+    fn process_sample(&mut self, params: &RackParams, shared: &SharedAudio) -> f32 {
+        if params.seq.playing {
+            if !self.was_playing {
+                self.was_playing = true;
+                self.step_idx = 0;
+                self.bar_idx = 0;
+                self.sample_counter = 0.0;
+                shared.current_bar.store(0, Ordering::Relaxed);
+                self.record_bar_if_needed(params, shared);
+                self.record_step_automation(params, shared);
+                self.trigger_step(0, params, shared);
+                shared.current_step.store(0, Ordering::Relaxed);
+                if params.seq.song_mode && !params.seq.recording && !params.seq.song_automation.is_empty() {
+                    if let Ok(mut pc) = shared.playback_controls.try_lock() {
+                        *pc = Some(self.active_controls(params));
+                    }
+                }
+            }
+
+            let ctrl_for_clock = self.active_controls(params);
+            // 16th-note duration in samples, with swing on odd steps
+            let base_step_samples = (60.0 / params.seq.bpm as f64) * 0.25 * self.sample_rate as f64;
+            let swing_offset = if self.step_idx % 2 == 0 {
+                base_step_samples * (ctrl_for_clock.swing as f64 * 0.45)
+            } else {
+                -base_step_samples * (ctrl_for_clock.swing as f64 * 0.45)
+            };
+            let step_samples = (base_step_samples + swing_offset).max(64.0);
+
+            self.sample_counter += 1.0;
+            if self.sample_counter >= step_samples {
+                self.sample_counter -= step_samples;
+                self.step_idx = (self.step_idx + 1) % NUM_STEPS;
+                if self.step_idx == 0 {
+                    if params.seq.song_mode
+                        && !params.seq.recording
+                        && !params.seq.song_bars.is_empty()
+                    {
+                        self.bar_idx = (self.bar_idx + 1) % params.seq.song_bars.len();
+                    } else {
+                        self.bar_idx += 1;
+                    }
+                    shared.current_bar.store(self.bar_idx, Ordering::Relaxed);
+                    self.record_bar_if_needed(params, shared);
+                }
+                self.record_step_automation(params, shared);
+                self.trigger_step(self.step_idx, params, shared);
+                shared.current_step.store(self.step_idx, Ordering::Relaxed);
+                if params.seq.song_mode && !params.seq.recording && !params.seq.song_automation.is_empty() {
+                    if let Ok(mut pc) = shared.playback_controls.try_lock() {
+                        *pc = Some(self.active_controls(params));
+                    }
+                }
+            }
+        } else if self.was_playing {
+            self.was_playing = false;
+            self.tb303_1.release();
+            self.tb303_2.release();
+            if let Ok(mut pc) = shared.playback_controls.try_lock() {
+                *pc = None;
+            }
+        }
+
+        let ctrl = self.active_controls(params);
+
+        let any_solo =
+            ctrl.tb303_1.solo || ctrl.tb303_2.solo || ctrl.tr808.solo || ctrl.tr909.solo;
+
+        let active = |mute: bool, solo: bool| -> bool {
+            if any_solo {
+                solo && !mute
+            } else {
+                !mute
+            }
+        };
+
+        let mut dry_mix = 0.0;
+        let mut delay_bus = 0.0;
+        let mut pcf_bus = 0.0;
+
+        // TB-303 #1
+        let mut out_303_1 = self.tb303_1.process(&ctrl.tb303_1);
+        if active(ctrl.tb303_1.mute, ctrl.tb303_1.solo) {
+            if ctrl.tb303_1.dist_send {
+                out_303_1 = self.distortion.process(out_303_1, &ctrl.distortion);
+            }
+            if ctrl.tb303_1.pcf_send {
+                pcf_bus += out_303_1;
+            } else {
+                dry_mix += out_303_1;
+            }
+            if ctrl.tb303_1.delay_send {
+                delay_bus += out_303_1;
+            }
+        }
+
+        // TB-303 #2
+        let mut out_303_2 = self.tb303_2.process(&ctrl.tb303_2);
+        if active(ctrl.tb303_2.mute, ctrl.tb303_2.solo) {
+            if ctrl.tb303_2.dist_send {
+                out_303_2 = self.distortion.process(out_303_2, &ctrl.distortion);
+            }
+            if ctrl.tb303_2.pcf_send {
+                pcf_bus += out_303_2;
+            } else {
+                dry_mix += out_303_2;
+            }
+            if ctrl.tb303_2.delay_send {
+                delay_bus += out_303_2;
+            }
+        }
+
+        // TR-808
+        let mut out_808 = self.tr808.process(&ctrl.tr808);
+        if active(ctrl.tr808.mute, ctrl.tr808.solo) {
+            if ctrl.tr808.dist_send {
+                out_808 = self.distortion.process(out_808, &ctrl.distortion);
+            }
+            if ctrl.tr808.pcf_send {
+                pcf_bus += out_808;
+            } else {
+                dry_mix += out_808;
+            }
+            if ctrl.tr808.delay_send {
+                delay_bus += out_808;
+            }
+        }
+
+        // TR-909
+        let mut out_909 = self.tr909.process(&ctrl.tr909);
+        if active(ctrl.tr909.mute, ctrl.tr909.solo) {
+            if ctrl.tr909.dist_send {
+                out_909 = self.distortion.process(out_909, &ctrl.distortion);
+            }
+            if ctrl.tr909.pcf_send {
+                pcf_bus += out_909;
+            } else {
+                dry_mix += out_909;
+            }
+            if ctrl.tr909.delay_send {
+                delay_bus += out_909;
+            }
+        }
+
+        let pcf_out = self.pcf.process(pcf_bus, &ctrl.pcf);
+        let delay_out = self.delay.process(delay_bus, &ctrl.delay);
+
+        let master = fast_tanh((dry_mix + pcf_out + delay_out) * ctrl.master_volume);
+        master
+    }
+}
+
+pub fn start_audio_stream(shared: Arc<SharedAudio>) -> Result<cpal::Stream, String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "No default audio output device found".to_string())?;
+
+    let config = device
+        .default_output_config()
+        .map_err(|e| format!("Failed to get default output config: {e}"))?;
+
+    let sample_rate = config.sample_rate().0 as f32;
+    let channels = config.channels() as usize;
+    let mut engine = AudioEngine::new(sample_rate);
+    let mut cached_params = RackParams::default();
+
+    let err_fn = |err| eprintln!("Audio stream error: {err}");
+
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_output_stream(
+            &config.into(),
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                if let Ok(guard) = shared.params.try_lock() {
+                    cached_params = guard.clone();
+                }
+                let mut peak = 0.0_f32;
+                for frame in data.chunks_mut(channels) {
+                    let s = engine.process_sample(&cached_params, &shared);
+                    peak = peak.max(s.abs());
+                    for sample in frame.iter_mut() {
+                        *sample = s;
+                    }
+                }
+                shared.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+            },
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_output_stream(
+            &config.into(),
+            move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                if let Ok(guard) = shared.params.try_lock() {
+                    cached_params = guard.clone();
+                }
+                let mut peak = 0.0_f32;
+                for frame in data.chunks_mut(channels) {
+                    let s = engine.process_sample(&cached_params, &shared);
+                    peak = peak.max(s.abs());
+                    let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    for sample in frame.iter_mut() {
+                        *sample = v;
+                    }
+                }
+                shared.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+            },
+            err_fn,
+            None,
+        ),
+        fmt => return Err(format!("Unsupported sample format: {fmt:?}")),
+    }
+    .map_err(|e| format!("Failed to build output stream: {e}"))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Failed to start audio stream: {e}"))?;
+
+    Ok(stream)
+}
