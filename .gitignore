@@ -1,5 +1,6 @@
 # Rust build output
 /target/
+/rb-songs-main/
 
 # OS / Editor files
 .DS_Store
@@ -7,3 +8,4 @@ Thumbs.db
 .vscode/
 *.swp
 *.swo
+*.zip
