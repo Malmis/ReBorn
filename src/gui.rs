@@ -8,6 +8,7 @@ use crate::rbs::{load_song, save_song};
 use crate::sequencer::{
     DrumPattern, Pattern, Tb303Step, NOTE_NAMES, NUM_PATTERNS, NUM_STEPS, PATTERN_NAMES,
 };
+use crate::tracker::{SharedTracker, TrackerController};
 use crate::wav_export::export_wav;
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke, Ui, Vec2};
 use std::path::PathBuf;
@@ -33,6 +34,18 @@ const INK_CREAM: Color32 = Color32::from_rgb(232, 226, 208);
 const PAT_COL_W: f32 = 104.0;
 const MIX_COL_W: f32 = 122.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Rack,
+    Tracker,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackerTab {
+    ModulePlayer,
+    RebornGrid,
+}
+
 pub struct RebornApp {
     shared: Arc<SharedAudio>,
     params: RackParams,
@@ -45,10 +58,17 @@ pub struct RebornApp {
     selected_808_voice: usize, // 0..7 = BD..OH, 8 = ACC
     selected_909_voice: usize, // 0..7 = BD..OH, 8 = ACC
     midi: MidiManager,
+    tracker: TrackerController,
+    view_mode: ViewMode,
+    tracker_tab: TrackerTab,
 }
 
 impl RebornApp {
-    pub fn new(shared: Arc<SharedAudio>, audio_error: Option<String>) -> Self {
+    pub fn new(
+        shared: Arc<SharedAudio>,
+        shared_tracker: Arc<SharedTracker>,
+        audio_error: Option<String>,
+    ) -> Self {
         let params = shared.params.lock().unwrap().clone();
         Self {
             shared,
@@ -56,7 +76,7 @@ impl RebornApp {
             audio_error,
             current_file: None,
             status_text: Some((
-                "Redo - öppna .rbs/.reborn eller tryck PLAY".to_string(),
+                "Redo - öppna .rbs/.reborn/.xm/.mod/.it eller tryck PLAY".to_string(),
                 false,
             )),
             pattern_clipboard: None,
@@ -65,6 +85,9 @@ impl RebornApp {
             selected_808_voice: 0,
             selected_909_voice: 0,
             midi: MidiManager::new(),
+            tracker: TrackerController::new(shared_tracker),
+            view_mode: ViewMode::Rack,
+            tracker_tab: TrackerTab::RebornGrid,
         }
     }
 
@@ -117,26 +140,59 @@ impl RebornApp {
 
     fn handle_open(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Öppna ReBirth / Reborn-fil")
-            .add_filter("ReBirth & Reborn", &["rbs", "reborn", "json"])
+            .set_title("Öppna ReBirth / Reborn / Tracker-fil")
+            .add_filter(
+                "Alla låtformat",
+                &["rbs", "reborn", "json", "xm", "mod", "s3m", "it", "sid", "dw"],
+            )
+            .add_filter("Tracker-moduler (.xm/.mod/.s3m/.it)", &["xm", "mod", "s3m", "it", "sid", "dw"])
             .add_filter("ReBirth Song (.rbs)", &["rbs"])
             .add_filter("Reborn Song (.reborn)", &["reborn", "json"])
             .pick_file()
         {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "xm" | "mod" | "s3m" | "it" | "sid" | "dw") {
+                self.load_tracker_path(&path);
+                return;
+            }
             match load_song(&path) {
                 Ok(res) => {
                     self.params = res.params;
-                    let is_rbs = path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("rbs"))
-                        .unwrap_or(false);
+                    let is_rbs = ext == "rbs";
                     self.current_file = if is_rbs { None } else { Some(path) };
                     self.status_text = Some((res.status_message, false));
                 }
                 Err(err) => {
                     self.status_text = Some((err, true));
                 }
+            }
+        }
+    }
+
+    fn handle_open_tracker_module(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Öppna Tracker-modul (.xm / .mod / .s3m / .it)")
+            .add_filter("Tracker-moduler", &["xm", "mod", "s3m", "it", "sid", "dw"])
+            .pick_file()
+        {
+            self.load_tracker_path(&path);
+        }
+    }
+
+    fn load_tracker_path(&mut self, path: &std::path::Path) {
+        let sr = self.shared.get_sample_rate();
+        match self.tracker.load_file(path, sr) {
+            Ok(msg) => {
+                self.view_mode = ViewMode::Tracker;
+                self.tracker_tab = TrackerTab::ModulePlayer;
+                self.status_text = Some((msg, false));
+            }
+            Err(err) => {
+                self.status_text = Some((err, true));
             }
         }
     }
@@ -193,11 +249,498 @@ impl RebornApp {
             _ => {}
         }
     }
+
+    fn draw_tracker_view(&mut self, ui: &mut Ui, unit_pats: [usize; 4], current_step: usize) {
+        Frame::none()
+            .fill(Color32::from_rgb(16, 20, 26))
+            .stroke(Stroke::new(1.5_f32, Color32::from_rgb(60, 74, 92)))
+            .inner_margin(Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+
+                // Tracker Top Bar: Sub-tabs + Module Open + Module Transport
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("REBORN TRACKER")
+                            .strong()
+                            .size(14.0)
+                            .color(Color32::from_rgb(80, 215, 240)),
+                    );
+                    ui.separator();
+
+                    let is_grid = self.tracker_tab == TrackerTab::RebornGrid;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("REBORN 4-CH TRACKER")
+                                    .strong()
+                                    .size(10.5)
+                                    .color(if is_grid { INK_DARK } else { Color32::WHITE }),
+                            )
+                            .fill(if is_grid {
+                                Color32::from_rgb(235, 195, 50)
+                            } else {
+                                Color32::from_rgb(44, 52, 64)
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.tracker_tab = TrackerTab::RebornGrid;
+                    }
+
+                    let is_mod = self.tracker_tab == TrackerTab::ModulePlayer;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("MOD / XM / S3M / IT PLAYER")
+                                    .strong()
+                                    .size(10.5)
+                                    .color(if is_mod { INK_DARK } else { Color32::WHITE }),
+                            )
+                            .fill(if is_mod {
+                                Color32::from_rgb(80, 210, 235)
+                            } else {
+                                Color32::from_rgb(44, 52, 64)
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.tracker_tab = TrackerTab::ModulePlayer;
+                    }
+
+                    ui.separator();
+                    if ui
+                        .button("Öppna .xm / .mod / .s3m / .it")
+                        .clicked()
+                    {
+                        self.handle_open_tracker_module();
+                    }
+
+                    // Module Player Transport (always accessible in Tracker View)
+                    if self.tracker.info.is_some() {
+                        ui.separator();
+                        let mod_playing = self.tracker.shared.playing.load(Ordering::Relaxed);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if mod_playing { "PAUSE MOD" } else { "PLAY MOD" })
+                                        .strong()
+                                        .size(10.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(if mod_playing {
+                                    Color32::from_rgb(200, 120, 35)
+                                } else {
+                                    Color32::from_rgb(46, 170, 72)
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.tracker.set_playing(!mod_playing);
+                        }
+                        if ui.button("RESTART").clicked() {
+                            self.tracker.restart();
+                        }
+                        let mut vol = self.tracker.shared.volume();
+                        ui.label(RichText::new("MOD VOL:").size(10.0).color(Color32::LIGHT_GRAY));
+                        if ui
+                            .add(egui::Slider::new(&mut vol, 0.0..=1.5).show_value(false))
+                            .changed()
+                        {
+                            self.tracker.shared.set_volume(vol);
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                match self.tracker_tab {
+                    TrackerTab::RebornGrid => {
+                        self.draw_reborn_4ch_tracker(ui, unit_pats, current_step);
+                    }
+                    TrackerTab::ModulePlayer => {
+                        self.draw_module_tracker_player(ui);
+                    }
+                }
+            });
+    }
+
+    /// Classic vertical ProTracker-style 4-channel editor for ReBorn's own 4 machines!
+    fn draw_reborn_4ch_tracker(&mut self, ui: &mut Ui, unit_pats: [usize; 4], current_step: usize) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "CH01: {} ({})   |   CH02: {} ({})   |   CH03: {} ({})   |   CH04: {} ({})",
+                    self.params.tb303_1.model.name(),
+                    PATTERN_NAMES[unit_pats[0]],
+                    self.params.tb303_2.model.name(),
+                    PATTERN_NAMES[unit_pats[1]],
+                    self.params.tr808.model.name(),
+                    PATTERN_NAMES[unit_pats[2]],
+                    self.params.tr909.model.name(),
+                    PATTERN_NAMES[unit_pats[3]],
+                ))
+                .monospace()
+                .strong()
+                .size(11.5)
+                .color(Color32::from_rgb(240, 205, 85)),
+            );
+        });
+        ui.label(
+            RichText::new("Tips: Klicka på not/gate för att redigera direkt i trackern (högerklick på not = -1 halvton). Tryck PLAY i toppmenyn för att lyssna.")
+                .size(10.5)
+                .color(Color32::from_rgb(145, 160, 178)),
+        );
+        ui.add_space(6.0);
+
+        egui::Grid::new("reborn_4ch_tracker_grid")
+            .striped(true)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                // Header row
+                ui.label(RichText::new("ROW").monospace().strong().color(Color32::from_rgb(130, 185, 220)));
+                ui.label(RichText::new("CH01 (SYNTH 1)").monospace().strong().color(Color32::from_rgb(255, 145, 110)));
+                ui.label(RichText::new("CH02 (SYNTH 2)").monospace().strong().color(Color32::from_rgb(255, 205, 95)));
+                ui.label(RichText::new("CH03 (DRUM 1)").monospace().strong().color(Color32::from_rgb(245, 130, 55)));
+                ui.label(RichText::new("CH04 (DRUM 2)").monospace().strong().color(Color32::from_rgb(95, 185, 245)));
+                ui.end_row();
+
+                for row in 0..NUM_STEPS {
+                    let is_now = self.params.seq.playing && row == current_step;
+                    let row_col = if is_now {
+                        Color32::from_rgb(255, 235, 70)
+                    } else if row % 4 == 0 {
+                        Color32::from_rgb(160, 220, 255)
+                    } else {
+                        Color32::from_rgb(120, 132, 148)
+                    };
+                    ui.label(RichText::new(format!("{row:02X}")).monospace().strong().size(13.0).color(row_col));
+
+                    // CH01: Synth 1
+                    ui.push_id(("trk_s1", row), |ui| {
+                        let s = &mut self.params.seq.patterns[unit_pats[0]].tb303_1[row];
+                        draw_tracker_synth_cell(ui, s, is_now);
+                    });
+
+                    // CH02: Synth 2
+                    ui.push_id(("trk_s2", row), |ui| {
+                        let s = &mut self.params.seq.patterns[unit_pats[1]].tb303_2[row];
+                        draw_tracker_synth_cell(ui, s, is_now);
+                    });
+
+                    // CH03: Drum 1
+                    ui.push_id(("trk_d1", row), |ui| {
+                        let d = &mut self.params.seq.patterns[unit_pats[2]].tr808;
+                        draw_tracker_drum_cell(ui, d, row, is_now, Color32::from_rgb(235, 115, 40));
+                    });
+
+                    // CH04: Drum 2
+                    ui.push_id(("trk_d2", row), |ui| {
+                        let d = &mut self.params.seq.patterns[unit_pats[3]].tr909;
+                        draw_tracker_drum_cell(ui, d, row, is_now, Color32::from_rgb(75, 165, 235));
+                    });
+
+                    ui.end_row();
+                }
+            });
+    }
+
+    /// Live-scrolling ProTracker / FastTracker 2 module player view for .xm, .mod, .s3m, .it, .sid, .dw
+    fn draw_module_tracker_player(&mut self, ui: &mut Ui) {
+        let Some(info) = self.tracker.info.clone() else {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Ingen tracker-modul laddad ännu")
+                        .strong()
+                        .size(16.0)
+                        .color(Color32::from_rgb(190, 205, 220)),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Stöder .xm (FastTracker 2), .mod (Amiga ProTracker), .s3m (ScreamTracker 3), .it (Impulse Tracker), .sid (C64) & .dw")
+                        .size(12.0)
+                        .color(Color32::from_rgb(135, 150, 168)),
+                );
+                ui.add_space(12.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Öppna .xm / .mod / .s3m / .it")
+                                .strong()
+                                .size(13.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(HEADER_BLUE)
+                        .min_size(Vec2::new(220.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    self.handle_open_tracker_module();
+                }
+            });
+            return;
+        };
+
+        let cur_tl = self.tracker.shared.current_timeline_idx.load(Ordering::Relaxed);
+        let cur_ord = self.tracker.shared.current_order.load(Ordering::Relaxed);
+        let cur_pat = self.tracker.shared.current_pattern.load(Ordering::Relaxed);
+        let cur_row = self.tracker.shared.current_row.load(Ordering::Relaxed);
+        let cur_bpm = self.tracker.shared.current_bpm.load(Ordering::Relaxed);
+        let pos_s = self.tracker.shared.pos_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+
+        // Module info & live LED telemetry
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{} [{}]", info.title, info.format))
+                    .strong()
+                    .size(14.0)
+                    .color(Color32::from_rgb(255, 215, 90)),
+            );
+            ui.separator();
+            ui.label(RichText::new("ORD").size(9.5).color(Color32::LIGHT_GRAY));
+            led_display(ui, &format!("{cur_ord:02X}"), 34.0, 20.0);
+            ui.label(RichText::new("PAT").size(9.5).color(Color32::LIGHT_GRAY));
+            led_display(ui, &format!("{cur_pat:02X}"), 34.0, 20.0);
+            ui.label(RichText::new("ROW").size(9.5).color(Color32::LIGHT_GRAY));
+            led_display(ui, &format!("{cur_row:02X}"), 34.0, 20.0);
+            ui.label(RichText::new("BPM").size(9.5).color(Color32::LIGHT_GRAY));
+            led_display(ui, &format!("{cur_bpm:03}"), 42.0, 20.0);
+            ui.separator();
+            let pm = (pos_s / 60.0) as u32;
+            let ps = (pos_s % 60.0) as u32;
+            let dm = (info.duration_secs / 60.0) as u32;
+            let ds = (info.duration_secs % 60.0) as u32;
+            ui.label(
+                RichText::new(format!("{pm:02}:{ps:02} / {dm:02}:{ds:02}  ({} ch, {} inst)", info.num_channels, info.num_instruments))
+                    .monospace()
+                    .size(11.5)
+                    .color(Color32::from_rgb(175, 215, 235)),
+            );
+        });
+
+        ui.add_space(6.0);
+
+        if info.rows.is_empty() {
+            ui.label("Modulen har inga synliga pattern-rader.");
+            return;
+        }
+
+        // Centered scrolling window of 29 rows around the currently playing row (authentic FT2/ProTracker feel!)
+        let total = info.rows.len();
+        let center = cur_tl.min(total - 1);
+        let half_win = 14usize;
+        let start = center.saturating_sub(half_win);
+        let end = (start + 29).min(total);
+        let vis_ch = info.rows[0].cells.len();
+
+        let mut seek_target: Option<usize> = None;
+
+        egui::ScrollArea::horizontal().id_salt("mod_tracker_hscroll").show(ui, |ui| {
+            egui::Grid::new("mod_tracker_rows")
+                .spacing([8.0, 2.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("POS  ROW").monospace().strong().size(11.0).color(Color32::from_rgb(130, 185, 220)));
+                    for ch in 0..vis_ch {
+                        ui.label(
+                            RichText::new(format!("  CH{:02}  ", ch + 1))
+                                .monospace()
+                                .strong()
+                                .size(11.0)
+                                .color(Color32::from_rgb(130, 185, 220)),
+                        );
+                    }
+                    ui.end_row();
+
+                    for idx in start..end {
+                        let r = &info.rows[idx];
+                        let is_cur = idx == center;
+                        let bg = if is_cur {
+                            Color32::from_rgb(38, 86, 138)
+                        } else if r.row_idx % 4 == 0 {
+                            Color32::from_rgb(24, 30, 38)
+                        } else {
+                            Color32::from_rgb(16, 20, 26)
+                        };
+
+                        let row_txt = format!("{:02X}:{:02X} {:02X}", r.order_idx, r.pattern_idx, r.row_idx);
+                        let row_col = if is_cur {
+                            Color32::from_rgb(255, 240, 90)
+                        } else if r.row_idx % 4 == 0 {
+                            Color32::from_rgb(155, 210, 245)
+                        } else {
+                            Color32::from_rgb(110, 122, 138)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(row_txt).monospace().size(11.5).color(row_col))
+                                    .fill(bg)
+                                    .frame(true),
+                            )
+                            .on_hover_text("Klicka för att hoppa hit i låten")
+                            .clicked()
+                        {
+                            seek_target = Some(idx);
+                        }
+
+                        for cell in &r.cells {
+                            let c_col = if is_cur {
+                                Color32::WHITE
+                            } else if cell.starts_with("---") {
+                                Color32::from_rgb(72, 82, 96)
+                            } else if cell.starts_with("===") || cell.starts_with("^^^") {
+                                Color32::from_rgb(225, 110, 110)
+                            } else {
+                                Color32::from_rgb(125, 235, 165)
+                            };
+                            Frame::none()
+                                .fill(bg)
+                                .inner_margin(Margin::symmetric(4.0, 1.0))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(cell).monospace().size(11.5).color(c_col));
+                                });
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+
+        if let Some(target) = seek_target {
+            self.tracker.seek_to_timeline_row(target);
+        }
+    }
+}
+
+fn draw_tracker_synth_cell(ui: &mut Ui, step: &mut Tb303Step, is_now: bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let note_str = if step.gate {
+            let oct = 2 + step.octave as i32;
+            format!("{}{}", NOTE_NAMES[step.note as usize], oct)
+        } else {
+            "---".to_string()
+        };
+        let bg = if is_now {
+            Color32::from_rgb(45, 105, 165)
+        } else if step.gate {
+            Color32::from_rgb(36, 46, 58)
+        } else {
+            Color32::from_rgb(22, 26, 32)
+        };
+        let fg = if step.gate {
+            Color32::from_rgb(130, 240, 175)
+        } else {
+            Color32::from_rgb(80, 90, 104)
+        };
+        let r = ui
+            .add(
+                egui::Button::new(RichText::new(note_str).monospace().strong().size(12.0).color(fg))
+                    .min_size(Vec2::new(42.0, 20.0))
+                    .fill(bg),
+            )
+            .on_hover_text("Vänsterklick: byt ton / slå på | Högerklick: -1 halvton");
+        if r.clicked() {
+            if !step.gate {
+                step.gate = true;
+            } else {
+                step.note = (step.note + 1) % 12;
+            }
+        }
+        if r.secondary_clicked() {
+            if step.gate {
+                step.note = (step.note + 11) % 12;
+            }
+        }
+
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(if step.gate { "ON" } else { ".." })
+                        .monospace()
+                        .size(10.0)
+                        .color(Color32::WHITE),
+                )
+                .min_size(Vec2::new(26.0, 20.0))
+                .fill(if step.gate {
+                    Color32::from_rgb(50, 130, 75)
+                } else {
+                    Color32::from_rgb(36, 40, 46)
+                }),
+            )
+            .clicked()
+        {
+            step.gate = !step.gate;
+        }
+
+        if ui
+            .add(
+                egui::Button::new(RichText::new("A").monospace().size(10.0).color(Color32::WHITE))
+                    .min_size(Vec2::new(20.0, 20.0))
+                    .fill(if step.accent {
+                        Color32::from_rgb(220, 125, 30)
+                    } else {
+                        Color32::from_rgb(36, 40, 46)
+                    }),
+            )
+            .clicked()
+        {
+            step.accent = !step.accent;
+        }
+        if ui
+            .add(
+                egui::Button::new(RichText::new("S").monospace().size(10.0).color(Color32::WHITE))
+                    .min_size(Vec2::new(20.0, 20.0))
+                    .fill(if step.slide {
+                        Color32::from_rgb(48, 135, 210)
+                    } else {
+                        Color32::from_rgb(36, 40, 46)
+                    }),
+            )
+            .clicked()
+        {
+            step.slide = !step.slide;
+        }
+    });
+}
+
+fn draw_tracker_drum_cell(
+    ui: &mut Ui,
+    pat: &mut DrumPattern,
+    row: usize,
+    is_now: bool,
+    accent_col: Color32,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for v in 0..NUM_DRUM_VOICES {
+            let on = pat.steps[v][row];
+            let bg = if is_now && on {
+                Color32::from_rgb(255, 230, 70)
+            } else if on {
+                accent_col
+            } else {
+                Color32::from_rgb(28, 32, 38)
+            };
+            let fg = if on { INK_DARK } else { Color32::from_rgb(85, 92, 102) };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(DRUM_NAMES[v]).monospace().size(9.5).color(fg))
+                        .min_size(Vec2::new(24.0, 20.0))
+                        .fill(bg),
+                )
+                .clicked()
+            {
+                pat.steps[v][row] = !on;
+            }
+        }
+    });
 }
 
 impl eframe::App for RebornApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.params.seq.playing {
+        if self.params.seq.playing || self.tracker.shared.playing.load(Ordering::Relaxed) {
             ctx.request_repaint();
         }
 
@@ -573,8 +1116,52 @@ impl eframe::App for RebornApp {
 
                 ui.add_space(3.0);
 
-                // Row 2: Global Pattern Bank + LINK/INDEP toggle + Copy / Paste / Clear + Status
+                // Row 2: View switcher (RACK / TRACKER) + Global Pattern Bank + LINK/INDEP + Copy / Paste / Clear + Status
                 ui.horizontal(|ui| {
+                    let rack_sel = self.view_mode == ViewMode::Rack;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("RACK").strong().size(10.5).color(if rack_sel {
+                                    INK_DARK
+                                } else {
+                                    Color32::WHITE
+                                }),
+                            )
+                            .fill(if rack_sel {
+                                Color32::from_rgb(235, 195, 50)
+                            } else {
+                                Color32::from_rgb(55, 62, 74)
+                            }),
+                        )
+                        .on_hover_text("Visa klassiska ReBorn RB-338-racket")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::Rack;
+                    }
+                    let trk_sel = self.view_mode == ViewMode::Tracker;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("TRACKER").strong().size(10.5).color(if trk_sel {
+                                    INK_DARK
+                                } else {
+                                    Color32::WHITE
+                                }),
+                            )
+                            .fill(if trk_sel {
+                                Color32::from_rgb(80, 210, 235)
+                            } else {
+                                Color32::from_rgb(55, 62, 74)
+                            }),
+                        )
+                        .on_hover_text("Visa inbyggd Tracker & .xm/.mod/.s3m/.it-spelare")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::Tracker;
+                    }
+
+                    ui.separator();
                     ui.label(RichText::new("PATTERN:").strong().size(10.5).color(Color32::WHITE));
                     for i in 0..NUM_PATTERNS {
                         let is_sel = self.params.seq.current_pattern == i;
@@ -1133,6 +1720,11 @@ impl eframe::App for RebornApp {
                             self.params.seq.unit_patterns[3].min(NUM_PATTERNS - 1),
                         ]
                     };
+
+                    if self.view_mode == ViewMode::Tracker {
+                        self.draw_tracker_view(ui, unit_pats, current_step);
+                        return;
+                    }
 
                     // Compute exact shared faceplate width so all 4 units & MIX strips align pixel-perfectly!
                     let total_w = ui.available_width();

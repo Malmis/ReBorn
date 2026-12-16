@@ -38,7 +38,10 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
   - Tryck **PLAY** i **SONG**-läge så spelas hela låten upp medan rattarna vrider sig själva i realtid.
 - **Reset reglage**: Återställer alla rattar, volymer och effekter till ursprungsläge.
 
-### Filstöd, WAV-export & MIDI
+### Filstöd, Tracker, WAV-export & MIDI
+- **Inbyggd Tracker (`RACK` / `TRACKER`-vy)**:
+  - **REBORN 4-CH TRACKER**: Klassisk vertikal ProTracker-vy (`00–0F`) för att live-redigera alla 4 ReBorn-maskiner (noter, gate, Accent, Slide & trumslag).
+  - **MOD / XM / S3M / IT-spelare** (`xmrs` + `xmrsplayer`): Öppna och spela upp klassiska tracker-moduler (`.xm`, `.mod`, `.s3m`, `.it`, `.sid`, `.dw`) i äkta stereo med centrerad scrollande pattern-vy, klickbar seek-funktion, LED-visning (`ORD`, `PAT`, `ROW`, `BPM`) och egen `MOD VOL`-kontroll.
 - **`.reborn` / `.json`**: Sparar och öppnar hela projektet förlustfritt (alla 8 patterns, reglagelägen, inspelad låt och automation).
 - **`.rbs` (Propellerhead ReBirth)**: Importstöd för både **ReBirth 2.x** (`CAT ` / `RB40` IFF-format) och **ReBirth 1.x** (`MThd` MIDI/SysEx).
 - **Export WAV**: Offline-renderar din inspelade låt (inklusive all automation) eller 4 takter av ditt nuvarande pattern direkt till en 16-bitars 44,1 kHz stereo `.wav`-fil.
@@ -66,11 +69,12 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
 
 ```text
 reborn/
-├── Cargo.toml           # Beroenden (eframe, cpal, midir, rfd, serde, serde_json)
+├── Cargo.toml           # Beroenden (eframe, cpal, midir, rfd, serde, xmrs, xmrsplayer)
 ├── src/
 │   ├── main.rs          # Startpunkt och fönsterkonfiguration
 │   ├── audio.rs         # Ljudmotor (cpal WASAPI), mixer, MIDI & realtidsclocka
 │   ├── sequencer.rs     # Patterns, Song Mode, automation & ControlSnapshot
+│   ├── tracker.rs       # Tracker-modulspelare (.xm/.mod/.s3m/.it/.sid/.dw) & pattern-vy
 │   ├── rbs.rs           # Spara/öppna .reborn samt import av gamla .rbs-filer
 │   ├── wav_export.rs    # Offline-rendering till 16-bitars 44,1 kHz stereo WAV
 │   ├── midi.rs          # MIDI-ingång för live-spelning och CC-styrning (midir)

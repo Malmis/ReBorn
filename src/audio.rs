@@ -6,6 +6,7 @@ use crate::dsp::effects::{
 use crate::dsp::fast_tanh;
 use crate::dsp::tb303::{Tb303, Tb303Params};
 use crate::sequencer::{ControlSnapshot, SequencerState, NUM_STEPS};
+use crate::tracker::SharedTracker;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -116,6 +117,7 @@ pub struct SharedAudio {
     pub midi_ccs: Mutex<Vec<(u8, u8)>>,
     pub peak_bits: AtomicU32,
     pub comp_gr_bits: AtomicU32,
+    pub sample_rate: AtomicU32,
 }
 
 impl SharedAudio {
@@ -137,7 +139,12 @@ impl SharedAudio {
             midi_ccs: Mutex::new(Vec::new()),
             peak_bits: AtomicU32::new(0.0_f32.to_bits()),
             comp_gr_bits: AtomicU32::new(0.0_f32.to_bits()),
+            sample_rate: AtomicU32::new(44_100),
         })
+    }
+
+    pub fn get_sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Relaxed)
     }
 
     pub fn get_peak(&self) -> f32 {
@@ -553,7 +560,10 @@ impl AudioEngine {
     }
 }
 
-pub fn start_audio_stream(shared: Arc<SharedAudio>) -> Result<cpal::Stream, String> {
+pub fn start_audio_stream(
+    shared: Arc<SharedAudio>,
+    shared_tracker: Arc<SharedTracker>,
+) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -563,7 +573,9 @@ pub fn start_audio_stream(shared: Arc<SharedAudio>) -> Result<cpal::Stream, Stri
         .default_output_config()
         .map_err(|e| format!("Failed to get default output config: {e}"))?;
 
-    let sample_rate = config.sample_rate().0 as f32;
+    let sample_rate_u32 = config.sample_rate().0;
+    shared.sample_rate.store(sample_rate_u32, Ordering::Relaxed);
+    let sample_rate = sample_rate_u32 as f32;
     let channels = config.channels() as usize;
     let mut engine = AudioEngine::new(sample_rate);
     let mut cached_params = RackParams::default();
@@ -585,9 +597,12 @@ pub fn start_audio_stream(shared: Arc<SharedAudio>) -> Result<cpal::Stream, Stri
                 let mut peak = 0.0_f32;
                 for frame in data.chunks_mut(channels) {
                     let s = engine.process_sample(&cached_params, &shared);
-                    peak = peak.max(s.abs());
-                    for sample in frame.iter_mut() {
-                        *sample = s;
+                    let (tl, tr) = shared_tracker.pop_sample();
+                    let out_l = fast_tanh(s + tl * cached_params.seq.master_volume);
+                    let out_r = fast_tanh(s + tr * cached_params.seq.master_volume);
+                    peak = peak.max(out_l.abs()).max(out_r.abs());
+                    for (ch, sample) in frame.iter_mut().enumerate() {
+                        *sample = if ch % 2 == 0 { out_l } else { out_r };
                     }
                 }
                 shared.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
@@ -609,10 +624,14 @@ pub fn start_audio_stream(shared: Arc<SharedAudio>) -> Result<cpal::Stream, Stri
                 let mut peak = 0.0_f32;
                 for frame in data.chunks_mut(channels) {
                     let s = engine.process_sample(&cached_params, &shared);
-                    peak = peak.max(s.abs());
-                    let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                    for sample in frame.iter_mut() {
-                        *sample = v;
+                    let (tl, tr) = shared_tracker.pop_sample();
+                    let out_l = fast_tanh(s + tl * cached_params.seq.master_volume);
+                    let out_r = fast_tanh(s + tr * cached_params.seq.master_volume);
+                    peak = peak.max(out_l.abs()).max(out_r.abs());
+                    let vl = (out_l.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    let vr = (out_r.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                    for (ch, sample) in frame.iter_mut().enumerate() {
+                        *sample = if ch % 2 == 0 { vl } else { vr };
                     }
                 }
                 shared.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
