@@ -9,6 +9,7 @@ use crate::sequencer::{
     DrumPattern, Pattern, Tb303Step, NOTE_NAMES, NUM_PATTERNS, NUM_STEPS, PATTERN_NAMES,
 };
 use crate::tracker::{SharedTracker, TrackerController};
+use crate::vst_host::SharedVst;
 use crate::wav_export::export_wav;
 use crate::xrns::export_xrns;
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke, Ui, Vec2};
@@ -67,12 +68,15 @@ pub struct RebornApp {
     tracker_cursor_ch: usize,
     tracker_edit_step: usize,
     tracker_base_oct: i8,
+    vst: Arc<SharedVst>,
+    show_vst_params: bool,
 }
 
 impl RebornApp {
     pub fn new(
         shared: Arc<SharedAudio>,
         shared_tracker: Arc<SharedTracker>,
+        shared_vst: Arc<SharedVst>,
         audio_error: Option<String>,
     ) -> Self {
         let params = shared.params.lock().unwrap().clone();
@@ -99,6 +103,8 @@ impl RebornApp {
             tracker_cursor_ch: 0,
             tracker_edit_step: 1,
             tracker_base_oct: 0,
+            vst: shared_vst,
+            show_vst_params: false,
         }
     }
 
@@ -206,6 +212,20 @@ impl RebornApp {
             .save_file()
         {
             match export_xrns(&path, &self.params) {
+                Ok(msg) => self.status_text = Some((msg, false)),
+                Err(err) => self.status_text = Some((err, true)),
+            }
+        }
+    }
+
+    fn handle_load_vst(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Ladda 64-bit VST2 Plugin (.dll)")
+            .add_filter("VST2 Plugin (.dll)", &["dll"])
+            .pick_file()
+        {
+            let sr = self.shared.get_sample_rate() as f32;
+            match self.vst.load_plugin(&path, sr) {
                 Ok(msg) => self.status_text = Some((msg, false)),
                 Err(err) => self.status_text = Some((err, true)),
             }
@@ -1016,7 +1036,12 @@ fn draw_tracker_drum_cell(
 
 impl eframe::App for RebornApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.params.seq.playing || self.tracker.shared.playing.load(Ordering::Relaxed) {
+        self.vst.poll_editor();
+        let vst_summary = self.vst.summary();
+        if self.params.seq.playing
+            || self.tracker.shared.playing.load(Ordering::Relaxed)
+            || vst_summary.as_ref().map(|s| s.editor_open).unwrap_or(false)
+        {
             ctx.request_repaint();
         }
 
@@ -1975,8 +2000,160 @@ impl eframe::App for RebornApp {
                             30.0,
                         );
                     });
+
+                    ui.add_space(8.0);
+
+                    // --- VST2 PLUGIN SLOT ---
+                    let vst_on = self.vst.enabled.load(Ordering::Relaxed);
+                    Frame::none()
+                        .fill(HEADER_BLUE)
+                        .rounding(Rounding::same(2.0))
+                        .inner_margin(Margin::symmetric(6.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let led_col = if vst_on && vst_summary.is_some() {
+                                    Color32::from_rgb(245, 55, 45)
+                                } else {
+                                    Color32::from_rgb(70, 30, 30)
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new("")
+                                            .min_size(Vec2::new(16.0, 10.0))
+                                            .fill(led_col),
+                                    )
+                                    .on_hover_text("Slå på/av VST2-plugin (Bypass)")
+                                    .clicked()
+                                {
+                                    self.vst.enabled.store(!vst_on, Ordering::Relaxed);
+                                }
+                                ui.label(RichText::new("VST2 SLOT").strong().size(10.5).color(Color32::WHITE));
+                            });
+                        });
+                    ui.add_space(4.0);
+                    if let Some(info) = &vst_summary {
+                        let kind = if info.is_synth { "SYNTH" } else { "FX" };
+                        ui.label(
+                            RichText::new(format!("{} [{}]", info.name, kind))
+                                .strong()
+                                .size(10.5)
+                                .color(Color32::from_rgb(240, 215, 110)),
+                        );
+                        if !info.vendor.is_empty() {
+                            ui.label(
+                                RichText::new(&info.vendor)
+                                    .size(9.0)
+                                    .color(Color32::from_rgb(175, 185, 198)),
+                            );
+                        }
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            let mut mix = self.vst.mix();
+                            if rotary_knob(
+                                ui,
+                                &mut mix,
+                                0.0..=1.0,
+                                1.0,
+                                "MIX",
+                                KNOB_DARK,
+                                Color32::WHITE,
+                                28.0,
+                            )
+                            .changed()
+                            {
+                                self.vst.set_mix(mix);
+                            }
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    if info.has_editor {
+                                        let lbl = if info.editor_open { "Stäng GUI" } else { "GUI" };
+                                        if ui.small_button(lbl).clicked() {
+                                            if info.editor_open {
+                                                self.vst.close_editor();
+                                            } else if let Err(err) = self.vst.open_editor() {
+                                                self.status_text = Some((err, true));
+                                            }
+                                        }
+                                    }
+                                    if info.num_params > 0 && ui.small_button("Params").clicked() {
+                                        self.show_vst_params = !self.show_vst_params;
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Byt .dll").clicked() {
+                                        self.handle_load_vst();
+                                    }
+                                    if ui.small_button("X").on_hover_text("Ta bort plugin").clicked() {
+                                        self.show_vst_params = false;
+                                        self.vst.unload();
+                                        self.status_text =
+                                            Some(("VST2-plugin borttagen".to_string(), false));
+                                    }
+                                });
+                            });
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Ladda VST2 (.dll)")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .min_size(Vec2::new(146.0, 24.0))
+                                    .fill(Color32::from_rgb(56, 68, 84)),
+                                )
+                                .on_hover_text("Ladda en 64-bitars VST2 effekt- eller synt-DLL")
+                                .clicked()
+                            {
+                                self.handle_load_vst();
+                            }
+                        });
+                    }
                 });
             });
+
+        // Optional floating VST2 Parameter Editor Window
+        if self.show_vst_params {
+            if let Some(info) = &vst_summary {
+                let mut open = self.show_vst_params;
+                egui::Window::new(format!("VST2 Parametrar - {}", info.name))
+                    .open(&mut open)
+                    .default_width(340.0)
+                    .default_height(420.0)
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            let params = self.vst.get_params();
+                            for p in params {
+                                let mut v = p.value;
+                                ui.horizontal(|ui| {
+                                    ui.set_min_width(310.0);
+                                    if ui
+                                        .add(egui::Slider::new(&mut v, 0.0..=1.0).text(&p.name))
+                                        .changed()
+                                    {
+                                        self.vst.set_param(p.index, v);
+                                    }
+                                    if !p.text.trim().is_empty() {
+                                        ui.label(
+                                            RichText::new(p.text.trim())
+                                                .size(10.0)
+                                                .color(Color32::LIGHT_GRAY),
+                                        );
+                                    }
+                                });
+                            }
+                        });
+                    });
+                self.show_vst_params = open;
+            } else {
+                self.show_vst_params = false;
+            }
+        }
 
         // === MAIN RACK: 4 STACKED HARDWARE UNITS (each = [PATTERN] [FACEPLATE] [MIX]) ===
         egui::CentralPanel::default()

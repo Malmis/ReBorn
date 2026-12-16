@@ -6,17 +6,24 @@ mod midi;
 mod rbs;
 mod sequencer;
 mod tracker;
+mod vst_host;
 mod wav_export;
 mod xrns;
 
 use audio::{start_audio_stream, SharedAudio};
 use gui::RebornApp;
 use tracker::SharedTracker;
+use vst_host::SharedVst;
 
 fn main() -> eframe::Result<()> {
     let shared = SharedAudio::new();
     let shared_tracker = SharedTracker::new();
-    let (_stream, audio_error) = match start_audio_stream(shared.clone(), shared_tracker.clone()) {
+    let shared_vst = SharedVst::new();
+    let (_stream, audio_error) = match start_audio_stream(
+        shared.clone(),
+        shared_tracker.clone(),
+        shared_vst.clone(),
+    ) {
         Ok(s) => (Some(s), None),
         Err(e) => (None, Some(e)),
     };
@@ -31,6 +38,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ReBorn RB-338",
         options,
-        Box::new(move |_cc| Ok(Box::new(RebornApp::new(shared, shared_tracker, audio_error)))),
+        Box::new(move |_cc| {
+            Ok(Box::new(RebornApp::new(
+                shared,
+                shared_tracker,
+                shared_vst,
+                audio_error,
+            )))
+        }),
     )
 }

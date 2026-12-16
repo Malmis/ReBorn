@@ -7,6 +7,7 @@ use crate::dsp::fast_tanh;
 use crate::dsp::tb303::{Tb303, Tb303Params};
 use crate::sequencer::{ControlSnapshot, SequencerState, NUM_STEPS};
 use crate::tracker::SharedTracker;
+use crate::vst_host::SharedVst;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -563,6 +564,7 @@ impl AudioEngine {
 pub fn start_audio_stream(
     shared: Arc<SharedAudio>,
     shared_tracker: Arc<SharedTracker>,
+    shared_vst: Arc<SharedVst>,
 ) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = host
@@ -579,6 +581,8 @@ pub fn start_audio_stream(
     let channels = config.channels() as usize;
     let mut engine = AudioEngine::new(sample_rate);
     let mut cached_params = RackParams::default();
+    let mut block_l = vec![0.0_f32; 4096];
+    let mut block_r = vec![0.0_f32; 4096];
 
     let err_fn = |err| eprintln!("Audio stream error: {err}");
 
@@ -592,14 +596,31 @@ pub fn start_audio_stream(
                 if let Ok(mut notes) = shared.midi_notes.try_lock() {
                     for ev in notes.drain(..) {
                         engine.handle_midi_event(ev);
+                        match ev {
+                            MidiEvent::NoteOn {
+                                channel,
+                                note,
+                                velocity,
+                            } => shared_vst.send_midi(0x90 | (channel & 0x0F), note, velocity),
+                            MidiEvent::NoteOff { channel } => {
+                                shared_vst.send_midi(0x80 | (channel & 0x0F), 60, 0)
+                            }
+                        }
                     }
                 }
-                let mut peak = 0.0_f32;
-                for frame in data.chunks_mut(channels) {
+                let frames = (data.len() / channels).min(block_l.len());
+                for i in 0..frames {
                     let s = engine.process_sample(&cached_params, &shared);
                     let (tl, tr) = shared_tracker.pop_sample();
-                    let out_l = fast_tanh(s + tl * cached_params.seq.master_volume);
-                    let out_r = fast_tanh(s + tr * cached_params.seq.master_volume);
+                    block_l[i] = s + tl * cached_params.seq.master_volume;
+                    block_r[i] = s + tr * cached_params.seq.master_volume;
+                }
+                shared_vst.process_block(&mut block_l[..frames], &mut block_r[..frames]);
+
+                let mut peak = 0.0_f32;
+                for (i, frame) in data.chunks_mut(channels).take(frames).enumerate() {
+                    let out_l = fast_tanh(block_l[i]);
+                    let out_r = fast_tanh(block_r[i]);
                     peak = peak.max(out_l.abs()).max(out_r.abs());
                     for (ch, sample) in frame.iter_mut().enumerate() {
                         *sample = if ch % 2 == 0 { out_l } else { out_r };
@@ -619,14 +640,31 @@ pub fn start_audio_stream(
                 if let Ok(mut notes) = shared.midi_notes.try_lock() {
                     for ev in notes.drain(..) {
                         engine.handle_midi_event(ev);
+                        match ev {
+                            MidiEvent::NoteOn {
+                                channel,
+                                note,
+                                velocity,
+                            } => shared_vst.send_midi(0x90 | (channel & 0x0F), note, velocity),
+                            MidiEvent::NoteOff { channel } => {
+                                shared_vst.send_midi(0x80 | (channel & 0x0F), 60, 0)
+                            }
+                        }
                     }
                 }
-                let mut peak = 0.0_f32;
-                for frame in data.chunks_mut(channels) {
+                let frames = (data.len() / channels).min(block_l.len());
+                for i in 0..frames {
                     let s = engine.process_sample(&cached_params, &shared);
                     let (tl, tr) = shared_tracker.pop_sample();
-                    let out_l = fast_tanh(s + tl * cached_params.seq.master_volume);
-                    let out_r = fast_tanh(s + tr * cached_params.seq.master_volume);
+                    block_l[i] = s + tl * cached_params.seq.master_volume;
+                    block_r[i] = s + tr * cached_params.seq.master_volume;
+                }
+                shared_vst.process_block(&mut block_l[..frames], &mut block_r[..frames]);
+
+                let mut peak = 0.0_f32;
+                for (i, frame) in data.chunks_mut(channels).take(frames).enumerate() {
+                    let out_l = fast_tanh(block_l[i]);
+                    let out_r = fast_tanh(block_r[i]);
                     peak = peak.max(out_l.abs()).max(out_r.abs());
                     let vl = (out_l.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                     let vr = (out_r.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;

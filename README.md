@@ -25,6 +25,7 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
 - **COMP (Master Compressor)**: På/av-knapp med röd LED, **RATIO**, **THRES** samt realtids **GR** (Gain Reduction)-mätare.
 - **REVERB**: Hall-reverb med på/av-LED, **SIZE** och **MIX** (av som standard).
 - **MOD FX**: Valbar **CHOR** (Chorus), **PHAS** (Phaser) eller **CRUSH** (Bitcrusher) med på/av-LED, **DEPTH** och **RATE** (av som standard).
+- **VST2 SLOT (`.dll`)**: Ladda valfri 64-bitars VST2 effekt- eller synt-plugin direkt i racket med Bypass-LED, **MIX**-ratt, **GUI**-knapp (öppnar pluginens eget Win32-fönster), **Params**-fönster för alla parametrar samt live MIDI-vidarebefordran.
 
 ### Patterns, Song Mode & Automation
 - **8 pattern-platser (`A1–A4`, `B1–B4`)** med ett förprogrammerat acid/techno-mönster på `A1`.
@@ -77,6 +78,7 @@ reborn/
 │   ├── sequencer.rs     # Patterns, Song Mode, automation & ControlSnapshot
 │   ├── tracker.rs       # Tracker-modulspelare (.xrns/.xm/.mod/.s3m/.it/.sid/.dw)
 │   ├── xrns.rs          # Renoise .xrns ZIP/XML/FLAC/WAV-import, uppspelning & export
+│   ├── vst_host.rs      # 64-bit VST2 plugin-host (.dll), ljud/MIDI & Win32 GUI-fönster
 │   ├── rbs.rs           # Spara/öppna .reborn samt import av gamla .rbs-filer
 │   ├── wav_export.rs    # Offline-rendering till 16-bitars 44,1 kHz stereo WAV
 │   ├── midi.rs          # MIDI-ingång för live-spelning och CC-styrning (midir)
