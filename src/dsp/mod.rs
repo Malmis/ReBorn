@@ -1,5 +1,6 @@
 pub mod drums;
 pub mod effects;
+pub mod sampler;
 pub mod tb303;
 
 use std::f32::consts::PI;

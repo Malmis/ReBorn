@@ -232,6 +232,19 @@ impl RebornApp {
         }
     }
 
+    fn handle_load_channel_sample(&mut self, ch: usize) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("Lägg till ljudfil (.wav / .flac) på CH0{}", ch + 1))
+            .add_filter("Ljudfiler (.wav, .flac)", &["wav", "flac"])
+            .pick_file()
+        {
+            match self.shared.samples.load_for_channel(ch, &path) {
+                Ok(msg) => self.status_text = Some((msg, false)),
+                Err(err) => self.status_text = Some((err, true)),
+            }
+        }
+    }
+
     fn load_tracker_path(&mut self, path: &std::path::Path) {
         let sr = self.shared.get_sample_rate();
         match self.tracker.load_file(path, sr) {
@@ -480,28 +493,77 @@ impl RebornApp {
             self.handle_tracker_keyboard_input(ui.ctx(), unit_pats);
         }
 
-        ui.add_space(4.0);
+        ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "CH01: {} ({})   |   CH02: {} ({})   |   CH03: {} ({})   |   CH04: {} ({})",
-                    self.params.tb303_1.model.name(),
-                    PATTERN_NAMES[unit_pats[0]],
-                    self.params.tb303_2.model.name(),
-                    PATTERN_NAMES[unit_pats[1]],
-                    self.params.tr808.model.name(),
-                    PATTERN_NAMES[unit_pats[2]],
-                    self.params.tr909.model.name(),
-                    PATTERN_NAMES[unit_pats[3]],
-                ))
-                .monospace()
-                .strong()
-                .size(11.0)
-                .color(Color32::from_rgb(240, 205, 85)),
+        // Per-Channel Sound & Instrument Strip (swap models, load custom WAV/FLAC, tweak knobs right in Tracker!)
+        let mut load_sample_ch: Option<usize> = None;
+        let mut clear_sample_ch: Option<usize> = None;
+        let smp_names = [
+            self.shared.samples.channel_name(0),
+            self.shared.samples.channel_name(1),
+            self.shared.samples.channel_name(2),
+            self.shared.samples.channel_name(3),
+        ];
+
+        ui.columns(4, |cols| {
+            // CH01 (Synth 1)
+            draw_tracker_synth_sound_card(
+                &mut cols[0],
+                "CH01",
+                PATTERN_NAMES[unit_pats[0]],
+                Color32::from_rgb(255, 145, 110),
+                &mut self.params.tb303_1,
+                smp_names[0].as_deref(),
+                &mut || load_sample_ch = Some(0),
+                &mut || clear_sample_ch = Some(0),
+            );
+            // CH02 (Synth 2)
+            draw_tracker_synth_sound_card(
+                &mut cols[1],
+                "CH02",
+                PATTERN_NAMES[unit_pats[1]],
+                Color32::from_rgb(255, 205, 95),
+                &mut self.params.tb303_2,
+                smp_names[1].as_deref(),
+                &mut || load_sample_ch = Some(1),
+                &mut || clear_sample_ch = Some(1),
+            );
+            // CH03 (Drum 1)
+            draw_tracker_drum_sound_card(
+                &mut cols[2],
+                "CH03",
+                PATTERN_NAMES[unit_pats[2]],
+                Color32::from_rgb(245, 130, 55),
+                &mut self.params.tr808,
+                smp_names[2].as_deref(),
+                &mut || load_sample_ch = Some(2),
+                &mut || clear_sample_ch = Some(2),
+            );
+            // CH04 (Drum 2)
+            draw_tracker_drum_sound_card(
+                &mut cols[3],
+                "CH04",
+                PATTERN_NAMES[unit_pats[3]],
+                Color32::from_rgb(95, 185, 245),
+                &mut self.params.tr909,
+                smp_names[3].as_deref(),
+                &mut || load_sample_ch = Some(3),
+                &mut || clear_sample_ch = Some(3),
             );
         });
-        ui.add_space(4.0);
+
+        if let Some(ch) = load_sample_ch {
+            self.handle_load_channel_sample(ch);
+        }
+        if let Some(ch) = clear_sample_ch {
+            self.shared.samples.clear_channel(ch);
+            self.status_text = Some((
+                format!("Återställde CH0{} till inbyggt ljud", ch + 1),
+                false,
+            ));
+        }
+
+        ui.add_space(6.0);
 
         egui::Grid::new("reborn_4ch_tracker_grid")
             .striped(true)
@@ -877,6 +939,176 @@ impl RebornApp {
             self.tracker.seek_to_timeline_row(target);
         }
     }
+}
+
+fn draw_tracker_synth_sound_card(
+    ui: &mut Ui,
+    ch_label: &str,
+    pat_name: &str,
+    title_col: Color32,
+    params: &mut Tb303Params,
+    custom_sample: Option<&str>,
+    on_load: &mut dyn FnMut(),
+    on_clear: &mut dyn FnMut(),
+) {
+    Frame::none()
+        .fill(Color32::from_rgb(26, 32, 42))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 84)))
+        .rounding(Rounding::same(3.0))
+        .inner_margin(Margin::same(5.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{ch_label} ({pat_name})"))
+                        .monospace()
+                        .strong()
+                        .size(10.5)
+                        .color(title_col),
+                );
+                egui::ComboBox::from_id_salt(format!("trk_card_{ch_label}"))
+                    .selected_text(RichText::new(params.model.name()).size(10.0))
+                    .width(76.0)
+                    .show_ui(ui, |ui| {
+                        for m in SynthModel::ALL {
+                            ui.selectable_value(&mut params.model, m, m.name());
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                if let Some(name) = custom_sample {
+                    ui.label(
+                        RichText::new(format!("SMP: {name}"))
+                            .size(9.5)
+                            .color(Color32::from_rgb(90, 230, 250)),
+                    );
+                    if ui.small_button("X").on_hover_text("Återgå till synt").clicked() {
+                        on_clear();
+                    }
+                } else {
+                    let saw = params.waveform == Waveform::Saw;
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("SAW").size(9.0).color(Color32::WHITE))
+                                .fill(if saw { HEADER_RED } else { Color32::from_rgb(55, 62, 72) }),
+                        )
+                        .clicked()
+                    {
+                        params.waveform = Waveform::Saw;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("SQR").size(9.0).color(Color32::WHITE))
+                                .fill(if !saw { HEADER_RED } else { Color32::from_rgb(55, 62, 72) }),
+                        )
+                        .clicked()
+                    {
+                        params.waveform = Waveform::Square;
+                    }
+                }
+                if ui
+                    .small_button("+ Ljud")
+                    .on_hover_text("Ladda egen .wav/.flac-sampling på denna kanal")
+                    .clicked()
+                {
+                    on_load();
+                }
+            });
+
+            ui.horizontal(|ui| {
+                rotary_knob(ui, &mut params.cutoff, 0.0..=1.0, 0.38, "CUT", KNOB_DARK, Color32::LIGHT_GRAY, 22.0);
+                rotary_knob(ui, &mut params.resonance, 0.0..=1.0, 0.65, "RES", KNOB_DARK, Color32::LIGHT_GRAY, 22.0);
+                rotary_knob(ui, &mut params.decay, 0.0..=1.0, 0.45, "DEC", KNOB_DARK, Color32::LIGHT_GRAY, 22.0);
+                rotary_knob(ui, &mut params.volume, 0.0..=1.0, 0.75, "VOL", KNOB_DARK, Color32::from_rgb(120, 230, 145), 22.0);
+            });
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.toggle_value(&mut params.mute, RichText::new("M").size(9.0));
+                ui.toggle_value(&mut params.solo, RichText::new("S").size(9.0));
+                ui.toggle_value(&mut params.dist_send, RichText::new("DST").size(9.0));
+                ui.toggle_value(&mut params.delay_send, RichText::new("DLY").size(9.0));
+                ui.toggle_value(&mut params.pcf_send, RichText::new("PCF").size(9.0));
+            });
+        });
+}
+
+fn draw_tracker_drum_sound_card(
+    ui: &mut Ui,
+    ch_label: &str,
+    pat_name: &str,
+    title_col: Color32,
+    params: &mut DrumParams,
+    custom_sample: Option<&str>,
+    on_load: &mut dyn FnMut(),
+    on_clear: &mut dyn FnMut(),
+) {
+    Frame::none()
+        .fill(Color32::from_rgb(26, 32, 42))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 84)))
+        .rounding(Rounding::same(3.0))
+        .inner_margin(Margin::same(5.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{ch_label} ({pat_name})"))
+                        .monospace()
+                        .strong()
+                        .size(10.5)
+                        .color(title_col),
+                );
+                egui::ComboBox::from_id_salt(format!("trk_card_{ch_label}"))
+                    .selected_text(RichText::new(params.model.name()).size(10.0))
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        for m in DrumModel::ALL {
+                            ui.selectable_value(&mut params.model, m, m.name());
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                if let Some(name) = custom_sample {
+                    ui.label(
+                        RichText::new(format!("BD: {name}"))
+                            .size(9.5)
+                            .color(Color32::from_rgb(90, 230, 250)),
+                    );
+                    if ui.small_button("X").on_hover_text("Återgå till standard-BD").clicked() {
+                        on_clear();
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Inbyggt kit")
+                            .size(9.5)
+                            .color(Color32::from_rgb(150, 160, 175)),
+                    );
+                }
+                if ui
+                    .small_button("+ Ljud")
+                    .on_hover_text("Ladda egen .wav/.flac-sampling (ersätter BD på denna kanal)")
+                    .clicked()
+                {
+                    on_load();
+                }
+            });
+
+            ui.horizontal(|ui| {
+                rotary_knob(ui, &mut params.voice_levels[0], 0.0..=1.2, 0.95, "BD", KNOB_DARK, Color32::LIGHT_GRAY, 22.0);
+                rotary_knob(ui, &mut params.voice_levels[1], 0.0..=1.2, 0.85, "SD", KNOB_DARK, Color32::LIGHT_GRAY, 22.0);
+                rotary_knob(ui, &mut params.voice_levels[6], 0.0..=1.2, 0.70, "CH", KNOB_DARK, Color32::LIGHT_GRAY, 22.0);
+                rotary_knob(ui, &mut params.volume, 0.0..=1.2, 0.80, "VOL", KNOB_DARK, Color32::from_rgb(120, 230, 145), 22.0);
+            });
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.toggle_value(&mut params.mute, RichText::new("M").size(9.0));
+                ui.toggle_value(&mut params.solo, RichText::new("S").size(9.0));
+                ui.toggle_value(&mut params.dist_send, RichText::new("DST").size(9.0));
+                ui.toggle_value(&mut params.delay_send, RichText::new("DLY").size(9.0));
+                ui.toggle_value(&mut params.pcf_send, RichText::new("PCF").size(9.0));
+            });
+        });
 }
 
 fn draw_tracker_synth_cell(

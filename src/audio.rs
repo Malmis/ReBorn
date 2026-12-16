@@ -4,6 +4,7 @@ use crate::dsp::effects::{
     ModFxParams, PcfFilter, PcfParams, Reverb, ReverbParams,
 };
 use crate::dsp::fast_tanh;
+use crate::dsp::sampler::{ChannelSample, SamplerVoice, SharedSamples};
 use crate::dsp::tb303::{Tb303, Tb303Params};
 use crate::sequencer::{ControlSnapshot, SequencerState, NUM_STEPS};
 use crate::tracker::SharedTracker;
@@ -116,6 +117,7 @@ pub struct SharedAudio {
     pub playback_controls: Mutex<Option<ControlSnapshot>>,
     pub midi_notes: Mutex<Vec<MidiEvent>>,
     pub midi_ccs: Mutex<Vec<(u8, u8)>>,
+    pub samples: Arc<SharedSamples>,
     pub peak_bits: AtomicU32,
     pub comp_gr_bits: AtomicU32,
     pub sample_rate: AtomicU32,
@@ -138,6 +140,7 @@ impl SharedAudio {
             playback_controls: Mutex::new(None),
             midi_notes: Mutex::new(Vec::new()),
             midi_ccs: Mutex::new(Vec::new()),
+            samples: SharedSamples::new(),
             peak_bits: AtomicU32::new(0.0_f32.to_bits()),
             comp_gr_bits: AtomicU32::new(0.0_f32.to_bits()),
             sample_rate: AtomicU32::new(44_100),
@@ -169,6 +172,8 @@ pub struct AudioEngine {
     compressor: Compressor,
     reverb: Reverb,
     mod_fx: ModFx,
+    samplers: [SamplerVoice; 4],
+    custom_samples: [Option<ChannelSample>; 4],
 
     // Sequencer clock
     sample_counter: f64,
@@ -191,6 +196,13 @@ impl AudioEngine {
             compressor: Compressor::new(sample_rate),
             reverb: Reverb::new(sample_rate),
             mod_fx: ModFx::new(sample_rate),
+            samplers: [
+                SamplerVoice::new(sample_rate),
+                SamplerVoice::new(sample_rate),
+                SamplerVoice::new(sample_rate),
+                SamplerVoice::new(sample_rate),
+            ],
+            custom_samples: [None, None, None, None],
             sample_counter: 0.0,
             step_idx: 0,
             bar_idx: 0,
@@ -332,36 +344,58 @@ impl AudioEngine {
             shared.active_patterns[u].store(pats[u], Ordering::Relaxed);
         }
 
-        // TB-303 #1
+        // TB-303 #1 (or custom CH01 sample)
         let s1 = params.seq.patterns[pats[0]].tb303_1[step];
         if s1.gate {
-            self.tb303_1.trigger(s1.midi_note(), s1.accent, s1.slide);
+            if let Some(smp) = &self.custom_samples[0] {
+                self.samplers[0].trigger(smp, s1.midi_note() + params.tb303_1.tuning, 36.0, s1.accent);
+            } else {
+                self.tb303_1.trigger(s1.midi_note(), s1.accent, s1.slide);
+            }
         } else {
             self.tb303_1.release();
+            self.samplers[0].release();
         }
 
-        // TB-303 #2
+        // TB-303 #2 (or custom CH02 sample)
         let s2 = params.seq.patterns[pats[1]].tb303_2[step];
         if s2.gate {
-            self.tb303_2.trigger(s2.midi_note(), s2.accent, s2.slide);
+            if let Some(smp) = &self.custom_samples[1] {
+                self.samplers[1].trigger(smp, s2.midi_note() + params.tb303_2.tuning, 36.0, s2.accent);
+            } else {
+                self.tb303_2.trigger(s2.midi_note(), s2.accent, s2.slide);
+            }
         } else {
             self.tb303_2.release();
+            self.samplers[1].release();
         }
 
-        // TR-808
+        // TR-808 (custom CH03 sample replaces BD when loaded)
         let p808 = &params.seq.patterns[pats[2]].tr808;
         let acc808 = p808.accent[step];
         for v in 0..NUM_DRUM_VOICES {
             if p808.steps[v][step] {
+                if v == 0 {
+                    if let Some(smp) = &self.custom_samples[2] {
+                        self.samplers[2].trigger(smp, 36.0, 36.0, acc808);
+                        continue;
+                    }
+                }
                 self.tr808.trigger(v, acc808);
             }
         }
 
-        // TR-909
+        // TR-909 (custom CH04 sample replaces BD when loaded)
         let p909 = &params.seq.patterns[pats[3]].tr909;
         let acc909 = p909.accent[step];
         for v in 0..NUM_DRUM_VOICES {
             if p909.steps[v][step] {
+                if v == 0 {
+                    if let Some(smp) = &self.custom_samples[3] {
+                        self.samplers[3].trigger(smp, 36.0, 36.0, acc909);
+                        continue;
+                    }
+                }
                 self.tr909.trigger(v, acc909);
             }
         }
@@ -486,8 +520,12 @@ impl AudioEngine {
         let mut delay_bus = 0.0;
         let mut pcf_bus = 0.0;
 
-        // TB-303 #1
-        let mut out_303_1 = self.tb303_1.process(&ctrl.tb303_1);
+        // TB-303 #1 (or custom CH01 sample)
+        let mut out_303_1 = if let Some(smp) = &self.custom_samples[0] {
+            self.samplers[0].process(smp, ctrl.tb303_1.volume)
+        } else {
+            self.tb303_1.process(&ctrl.tb303_1)
+        };
         if active(ctrl.tb303_1.mute, ctrl.tb303_1.solo) {
             if ctrl.tb303_1.dist_send {
                 out_303_1 = self.distortion.process(out_303_1, &ctrl.distortion);
@@ -502,8 +540,12 @@ impl AudioEngine {
             }
         }
 
-        // TB-303 #2
-        let mut out_303_2 = self.tb303_2.process(&ctrl.tb303_2);
+        // TB-303 #2 (or custom CH02 sample)
+        let mut out_303_2 = if let Some(smp) = &self.custom_samples[1] {
+            self.samplers[1].process(smp, ctrl.tb303_2.volume)
+        } else {
+            self.tb303_2.process(&ctrl.tb303_2)
+        };
         if active(ctrl.tb303_2.mute, ctrl.tb303_2.solo) {
             if ctrl.tb303_2.dist_send {
                 out_303_2 = self.distortion.process(out_303_2, &ctrl.distortion);
@@ -518,8 +560,11 @@ impl AudioEngine {
             }
         }
 
-        // TR-808
+        // TR-808 (+ custom CH03 sample if loaded)
         let mut out_808 = self.tr808.process(&ctrl.tr808);
+        if let Some(smp) = &self.custom_samples[2] {
+            out_808 += self.samplers[2].process(smp, ctrl.tr808.volume * ctrl.tr808.voice_levels[0]);
+        }
         if active(ctrl.tr808.mute, ctrl.tr808.solo) {
             if ctrl.tr808.dist_send {
                 out_808 = self.distortion.process(out_808, &ctrl.distortion);
@@ -534,8 +579,11 @@ impl AudioEngine {
             }
         }
 
-        // TR-909
+        // TR-909 (+ custom CH04 sample if loaded)
         let mut out_909 = self.tr909.process(&ctrl.tr909);
+        if let Some(smp) = &self.custom_samples[3] {
+            out_909 += self.samplers[3].process(smp, ctrl.tr909.volume * ctrl.tr909.voice_levels[0]);
+        }
         if active(ctrl.tr909.mute, ctrl.tr909.solo) {
             if ctrl.tr909.dist_send {
                 out_909 = self.distortion.process(out_909, &ctrl.distortion);
@@ -593,6 +641,9 @@ pub fn start_audio_stream(
                 if let Ok(guard) = shared.params.try_lock() {
                     cached_params = guard.clone();
                 }
+                if let Ok(smps) = shared.samples.slots.try_lock() {
+                    engine.custom_samples = smps.clone();
+                }
                 if let Ok(mut notes) = shared.midi_notes.try_lock() {
                     for ev in notes.drain(..) {
                         engine.handle_midi_event(ev);
@@ -636,6 +687,9 @@ pub fn start_audio_stream(
             move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
                 if let Ok(guard) = shared.params.try_lock() {
                     cached_params = guard.clone();
+                }
+                if let Ok(smps) = shared.samples.slots.try_lock() {
+                    engine.custom_samples = smps.clone();
                 }
                 if let Ok(mut notes) = shared.midi_notes.try_lock() {
                     for ev in notes.drain(..) {

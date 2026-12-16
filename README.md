@@ -41,7 +41,7 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
 
 ### Filstöd, Tracker, Renoise (.xrns), WAV-export & MIDI
 - **Inbyggd Tracker (`RACK` / `TRACKER`-vy)**:
-  - **REBORN 4-CH TRACKER**: Klassisk vertikal Renoise/ProTracker-vy (`00–0F`) för att live-redigera alla 4 ReBorn-maskiner med **Renoise-tangentbordsinmatning** (`Z–M` / `Q–U` för piano-noter, `1–8` för trumslag, piltangenter, `Del`, `EDIT ON/OFF`, `STEP 0–4`, `OCT -1/0/+1`).
+  - **REBORN 4-CH TRACKER**: Klassisk vertikal Renoise/ProTracker-vy (`00–0F`) för att live-redigera alla 4 ReBorn-maskiner med **Renoise-tangentbordsinmatning** (`Z–M` / `Q–U` för piano-noter, `1–8` för trumslag, piltangenter, `Del`, `EDIT ON/OFF`, `STEP 0–4`, `OCT -1/0/+1`) samt **ljudpanel per kanal** (byt synt/trummaskin, skruva filter/volym, och ladda egna **`.wav`/`.flac`-samplingar** direkt på `CH01–CH04`).
   - **Renoise (`.xrns`) & Tracker-spelare (`.xm`, `.mod`, `.s3m`, `.it`, `.sid`, `.dw`)**: Öppna och spela upp både samplingsbaserade **Renoise `.xrns`**-filer (ZIP + `Song.xml` + FLAC/WAV-samplingar) och klassiska tracker-moduler i stereo med rullande flerkanals pattern-vy och klickbar seek-funktion.
   - **Export XRNS**: Exportera dina ReBorn-patterns tillsammans med syntetiserade WAV-samplingar direkt som en giltig **Renoise `.xrns`**-fil för vidare redigering i Renoise!
 - **`.reborn` / `.json`**: Sparar och öppnar hela projektet förlustfritt (alla 8 patterns, reglagelägen, inspelad låt och automation).
@@ -86,6 +86,7 @@ reborn/
 │   ├── knob.rs          # Anpassade hårdvarukomponenter (rattar, reglar, LED)
 │   └── dsp/
 │       ├── mod.rs       # Hjälpfunktioner, brusgenerator & 1-polsfilter
+│       ├── sampler.rs   # Egen WAV/FLAC-sampler per tracker-kanal (kromatisk & one-shot)
 │       ├── tb303.rs     # Syntmodeller (TB-303, SH-101, Minimoog, Juno-106, FM-DX)
 │       ├── drums.rs     # Trummaskiner (TR-808, TR-909, TR-606, TR-707, CR-78)
 │       └── effects.rs   # Distortion, Delay, PCF, Compressor, Reverb & Mod FX
