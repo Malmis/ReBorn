@@ -917,11 +917,45 @@ impl RebornApp {
         let mut xrns_clear_ch: Option<usize> = None;
         let mut xrns_mute_ch: Option<usize> = None;
 
+        if !is_xrns && self.tracker.loaded_xmrs_bytes.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Skrivskyddad .xm/.mod/.s3m/.it-uppspelning — vill du byta ljud, editera noter eller spara som .xrns?")
+                        .size(10.5)
+                        .color(Color32::from_rgb(200, 210, 225)),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Redigera & Byt ljud (Öppna i Renoise-editor)")
+                                .strong()
+                                .size(10.5)
+                                .color(INK_DARK),
+                        )
+                        .fill(Color32::from_rgb(235, 195, 50)),
+                    )
+                    .clicked()
+                {
+                    let sr = self.shared.get_sample_rate();
+                    match self.tracker.convert_loaded_module_to_xrns_editor(sr) {
+                        Ok(msg) => {
+                            self.xrns_cursor_row = 0;
+                            self.xrns_cursor_ch = 0;
+                            self.status_text = Some((msg, false));
+                        }
+                        Err(err) => self.status_text = Some((err, true)),
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+
         if is_xrns {
             // Full Renoise Song Edit Toolbar (EDIT, STEP, OCT, Inst, BPM, LPB, +Pattern, +Channel, Save .xrns)
             let mut save_xrns_clicked = false;
             let mut append_pat_clicked = false;
             let mut add_ch_clicked = false;
+            let mut remove_ch_clicked = false;
             let mut tempo_changed: Option<(f32, usize)> = None;
 
             ui.horizontal(|ui| {
@@ -987,6 +1021,13 @@ impl RebornApp {
                     add_ch_clicked = true;
                 }
                 if ui
+                    .add_enabled(vis_ch > 1, egui::Button::new("- Kanal").small())
+                    .on_hover_text("Ta bort sista kanalen")
+                    .clicked()
+                {
+                    remove_ch_clicked = true;
+                }
+                if ui
                     .add(
                         egui::Button::new(RichText::new("Spara .xrns").strong().size(10.0).color(Color32::WHITE))
                             .fill(Color32::from_rgb(46, 150, 82)),
@@ -1007,6 +1048,11 @@ impl RebornApp {
             if add_ch_clicked {
                 self.tracker.xrns_add_channel();
                 self.status_text = Some(("Lade till ny kanal i Renoise-låten".to_string(), false));
+            }
+            if remove_ch_clicked {
+                self.tracker.xrns_remove_channel();
+                self.xrns_cursor_ch = self.xrns_cursor_ch.min(vis_ch.saturating_sub(2));
+                self.status_text = Some(("Tog bort sista kanalen i Renoise-låten".to_string(), false));
             }
             if save_xrns_clicked {
                 if let Some(path) = rfd::FileDialog::new()

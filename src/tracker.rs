@@ -87,6 +87,7 @@ pub struct TrackerController {
     pub shared: Arc<SharedTracker>,
     pub info: Option<TrackerInfo>,
     pub xrns_song: Option<crate::xrns::XrnsSong>,
+    pub loaded_xmrs_bytes: Option<Vec<u8>>,
     pub xrns_channel_muted: Vec<bool>,
     pub xrns_channel_custom: Vec<Option<String>>,
     stop_signal: Option<Arc<AtomicBool>>,
@@ -99,6 +100,7 @@ impl TrackerController {
             shared,
             info: None,
             xrns_song: None,
+            loaded_xmrs_bytes: None,
             xrns_channel_muted: Vec::new(),
             xrns_channel_custom: Vec::new(),
             stop_signal: None,
@@ -174,6 +176,7 @@ impl TrackerController {
             rows,
         });
         self.xrns_song = None;
+        self.loaded_xmrs_bytes = Some(bytes);
 
         self.shared.current_timeline_idx.store(0, Ordering::Relaxed);
         self.shared.current_order.store(0, Ordering::Relaxed);
@@ -296,6 +299,7 @@ impl TrackerController {
         let bpm = song.bpm.round() as usize;
 
         self.xrns_song = Some(song.clone());
+        self.loaded_xmrs_bytes = None;
         self.info = Some(info);
         self.xrns_channel_muted = vec![false; num_ch];
         self.xrns_channel_custom = vec![None; num_ch];
@@ -614,6 +618,172 @@ impl TrackerController {
         if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
             cmds.push(crate::xrns::XrnsCommand::AddChannel);
         }
+    }
+
+    pub fn xrns_remove_channel(&mut self) {
+        let Some(song) = self.xrns_song.as_mut() else {
+            return;
+        };
+        if song.num_tracks <= 1 {
+            return;
+        }
+        song.num_tracks -= 1;
+        song.channel_muted.pop();
+        song.channel_override_instr.pop();
+        for line in &mut song.timeline {
+            line.cells.pop();
+        }
+        self.xrns_channel_muted.pop();
+        self.xrns_channel_custom.pop();
+        if let Some(info) = self.info.as_mut() {
+            info.num_channels = song.num_tracks;
+            for row in &mut info.rows {
+                row.cells.pop();
+            }
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::RemoveChannel);
+        }
+    }
+
+    /// Converts the currently loaded .xm/.mod/.s3m/.it module into a live-editable Renoise (.xrns) session!
+    pub fn convert_loaded_module_to_xrns_editor(&mut self, sample_rate: u32) -> Result<String, String> {
+        let bytes = self
+            .loaded_xmrs_bytes
+            .as_ref()
+            .ok_or_else(|| "Ingen .xm/.mod/.s3m/.it-modul laddad".to_string())?;
+        let module = Module::load(bytes)
+            .map_err(|e| format!("Kunde inte konvertera modul: {e:?}"))?;
+
+        let num_ch = module.get_num_channels().clamp(1, 16);
+        let bpm = (module.default_bpm as f32).clamp(40.0, 260.0);
+        let lpb = 4usize;
+
+        // Extract PCM samples from each xmrs Instrument
+        let mut samples: Vec<Option<crate::xrns::XrnsSample>> = Vec::with_capacity(module.instrument.len());
+        for inst in &module.instrument {
+            let mut extracted = None;
+            if let InstrumentType::Default(def) = &inst.instr_type {
+                if let Some(Some(smp)) = def.sample.iter().find(|s| s.is_some()) {
+                    let (data, ch) = match &smp.data {
+                        Some(SampleDataType::Mono8(v)) => (
+                            v.iter().map(|&b| b as f32 / 128.0).collect::<Vec<f32>>(),
+                            1usize,
+                        ),
+                        Some(SampleDataType::Mono16(v)) => (
+                            v.iter().map(|&b| b as f32 / 32768.0).collect::<Vec<f32>>(),
+                            1usize,
+                        ),
+                        _ => (Vec::new(), 1usize),
+                    };
+                    if !data.is_empty() {
+                        extracted = Some(crate::xrns::XrnsSample {
+                            data,
+                            channels: ch,
+                            sample_rate: 8363.0,
+                            base_note: 48.0,
+                            volume: 1.0,
+                            loop_start: None,
+                            loop_end: None,
+                        });
+                    }
+                }
+            }
+            samples.push(extracted);
+        }
+
+        // Extract timeline lines & cells
+        let mut timeline = Vec::new();
+        let mut view_rows = Vec::new();
+        for entry in module.timeline_map.entries.iter().filter(|e| e.song == 0) {
+            let mut cells = vec![crate::xrns::XrnsCell::default(); num_ch];
+            let mut disp_cells = vec!["--- .. ..".to_string(); num_ch];
+
+            for ch in 0..num_ch {
+                if let Some((_, clip)) = module.clips.active_at(0, ch as u8, entry.tick) {
+                    if let Some(Track::Notes {
+                        rows: track_rows,
+                        instrument,
+                        ..
+                    }) = module.tracks.get(clip.track as usize)
+                    {
+                        let rel = entry.row_idx.saturating_sub(clip.source_start_row) as usize;
+                        if let Some(cell) = track_rows.get(rel) {
+                            match cell.event {
+                                CellEvent::NoteOn { pitch, .. }
+                                | CellEvent::NoteOnGhost { pitch, .. } => {
+                                    let midi = (pitch as u8) as i32;
+                                    let disp = format!(
+                                        "{} {:02X} 7F",
+                                        crate::xrns::format_xrns_note_str(midi),
+                                        instrument
+                                    );
+                                    cells[ch] = crate::xrns::XrnsCell {
+                                        note: Some(midi),
+                                        instrument: Some(*instrument),
+                                        volume: Some(1.0),
+                                        display: disp.clone(),
+                                    };
+                                    disp_cells[ch] = disp;
+                                }
+                                CellEvent::NoteOff { .. } | CellEvent::NoteCut => {
+                                    cells[ch] = crate::xrns::XrnsCell {
+                                        note: Some(-1),
+                                        instrument: None,
+                                        volume: None,
+                                        display: "OFF .. ..".to_string(),
+                                    };
+                                    disp_cells[ch] = "OFF .. ..".to_string();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            timeline.push(crate::xrns::XrnsLine {
+                order_idx: entry.order_idx as usize,
+                pattern_idx: entry.pattern_idx as usize,
+                row_idx: entry.row_idx as usize,
+                cells,
+            });
+            view_rows.push(TrackerRowView {
+                order_idx: entry.order_idx as usize,
+                pattern_idx: entry.pattern_idx as usize,
+                row_idx: entry.row_idx as usize,
+                cells: disp_cells,
+            });
+        }
+
+        let title = if module.name.trim().is_empty() {
+            "Konverterad låt".to_string()
+        } else {
+            module.name.trim().to_string()
+        };
+        let duration_secs = (timeline.len() as f64) * (60.0 / (bpm as f64 * lpb as f64));
+        let song = crate::xrns::XrnsSong {
+            bpm,
+            lpb,
+            num_tracks: num_ch,
+            samples,
+            timeline,
+            channel_muted: vec![false; num_ch],
+            channel_override_instr: vec![None; num_ch],
+        };
+        let info = TrackerInfo {
+            title: title.clone(),
+            format: "XRNS (Redigerbar)".to_string(),
+            num_channels: num_ch,
+            num_instruments: module.instrument.len(),
+            duration_secs,
+            rows: view_rows,
+        };
+
+        self.start_xrns_session(song, info, sample_rate, true);
+        Ok(format!(
+            "Öppnade \"{title}\" i Renoise-editorn — nu kan du byta ljud, editera noter och spara som .xrns!"
+        ))
     }
 
     pub fn xrns_save(&self, path: &Path) -> Result<String, String> {

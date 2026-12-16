@@ -92,6 +92,7 @@ pub enum XrnsCommand {
         lines: usize,
     },
     AddChannel,
+    RemoveChannel,
 }
 
 struct XrnsVoice {
@@ -282,6 +283,17 @@ impl XrnsPlayer {
                     self.voices.push(XrnsVoice::new());
                     for line in &mut self.song.timeline {
                         line.cells.push(XrnsCell::default());
+                    }
+                }
+            }
+            XrnsCommand::RemoveChannel => {
+                if self.song.num_tracks > 1 {
+                    self.song.num_tracks -= 1;
+                    self.song.channel_muted.pop();
+                    self.song.channel_override_instr.pop();
+                    self.voices.pop();
+                    for line in &mut self.song.timeline {
+                        line.cells.pop();
                     }
                 }
             }
