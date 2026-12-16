@@ -84,6 +84,14 @@ pub enum XrnsCommand {
     RemoveChannelSample {
         ch: usize,
     },
+    SetTempo {
+        bpm: f32,
+        lpb: usize,
+    },
+    AppendPattern {
+        lines: usize,
+    },
+    AddChannel,
 }
 
 struct XrnsVoice {
@@ -234,6 +242,47 @@ impl XrnsPlayer {
             XrnsCommand::RemoveChannelSample { ch } => {
                 if ch < self.song.channel_override_instr.len() {
                     self.song.channel_override_instr[ch] = None;
+                }
+            }
+            XrnsCommand::SetTempo { bpm, lpb } => {
+                self.song.bpm = bpm.clamp(30.0, 300.0);
+                self.song.lpb = lpb.clamp(1, 32);
+                self.samples_per_line = ((60.0
+                    / (self.song.bpm as f64 * self.song.lpb as f64))
+                    * self.sample_rate as f64)
+                    .max(64.0);
+            }
+            XrnsCommand::AppendPattern { lines } => {
+                let next_ord = self
+                    .song
+                    .timeline
+                    .last()
+                    .map(|l| l.order_idx + 1)
+                    .unwrap_or(0);
+                let next_pat = self
+                    .song
+                    .timeline
+                    .last()
+                    .map(|l| l.pattern_idx + 1)
+                    .unwrap_or(0);
+                for r in 0..lines {
+                    self.song.timeline.push(XrnsLine {
+                        order_idx: next_ord,
+                        pattern_idx: next_pat,
+                        row_idx: r,
+                        cells: vec![XrnsCell::default(); self.song.num_tracks],
+                    });
+                }
+            }
+            XrnsCommand::AddChannel => {
+                if self.song.num_tracks < 16 {
+                    self.song.num_tracks += 1;
+                    self.song.channel_muted.push(false);
+                    self.song.channel_override_instr.push(None);
+                    self.voices.push(XrnsVoice::new());
+                    for line in &mut self.song.timeline {
+                        line.cells.push(XrnsCell::default());
+                    }
                 }
             }
         }
@@ -874,6 +923,234 @@ pub fn format_xrns_note_str(midi: i32) -> String {
 
 pub fn parse_xrns_note_public(s: &str) -> Option<i32> {
     parse_xrns_note(s)
+}
+
+/// Create a brand-new blank Renoise `.xrns` song with 4 channels, 64 rows, and 2 built-in starter samples
+pub fn new_blank_xrns(bpm: f32, lpb: usize) -> (XrnsSong, TrackerInfo) {
+    let sr = 44_100.0_f32;
+    let num_tracks = 4usize;
+    let num_rows = 64usize;
+
+    // Generate 2 crisp starter samples (00: Synth Saw C-4, 01: Punchy Kick) so notes sound immediately
+    let mut synth_pcm = Vec::with_capacity(20_000);
+    let freq = 261.63_f32; // C-4
+    for i in 0..20_000 {
+        let t = i as f32 / sr;
+        let phase = (t * freq) % 1.0;
+        let env = (-t * 6.5).exp();
+        synth_pcm.push((2.0 * phase - 1.0) * env * 0.75);
+    }
+    let mut kick_pcm = Vec::with_capacity(14_000);
+    let mut ph = 0.0_f32;
+    for i in 0..14_000 {
+        let t = i as f32 / sr;
+        let f = 50.0 + 160.0 * (-t * 34.0).exp();
+        ph += f / sr;
+        let env = (-t * 7.5).exp();
+        kick_pcm.push(((ph * std::f32::consts::TAU).sin() * 1.6).tanh() * env);
+    }
+
+    let samples = vec![
+        Some(XrnsSample {
+            data: synth_pcm,
+            channels: 1,
+            sample_rate: sr,
+            base_note: 48.0,
+            volume: 1.0,
+            loop_start: None,
+            loop_end: None,
+        }),
+        Some(XrnsSample {
+            data: kick_pcm,
+            channels: 1,
+            sample_rate: sr,
+            base_note: 48.0,
+            volume: 1.0,
+            loop_start: None,
+            loop_end: None,
+        }),
+    ];
+
+    let mut timeline = Vec::with_capacity(num_rows);
+    let mut rows = Vec::with_capacity(num_rows);
+    for r in 0..num_rows {
+        timeline.push(XrnsLine {
+            order_idx: 0,
+            pattern_idx: 0,
+            row_idx: r,
+            cells: vec![XrnsCell::default(); num_tracks],
+        });
+        rows.push(TrackerRowView {
+            order_idx: 0,
+            pattern_idx: 0,
+            row_idx: r,
+            cells: vec!["--- .. ..".to_string(); num_tracks],
+        });
+    }
+
+    let song = XrnsSong {
+        bpm,
+        lpb,
+        num_tracks,
+        samples,
+        timeline,
+        channel_muted: vec![false; num_tracks],
+        channel_override_instr: vec![None; num_tracks],
+    };
+    let duration_secs = (num_rows as f64) * (60.0 / (bpm as f64 * lpb as f64));
+    let info = TrackerInfo {
+        title: "Ny Renoise-låt".to_string(),
+        format: "XRNS (Renoise)".to_string(),
+        num_channels: num_tracks,
+        num_instruments: 2,
+        duration_secs,
+        rows,
+    };
+    (song, info)
+}
+
+/// Save an edited `XrnsSong` back to a standard Renoise `.xrns` ZIP file (Song.xml + SampleData WAVs)
+pub fn save_edited_xrns(path: &Path, song: &XrnsSong) -> Result<String, String> {
+    let file = File::create(path).map_err(|e| format!("Kunde inte skapa .xrns-fil: {e}"))?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Renoise Song");
+
+    // 1. Write all sample data as WAVs
+    for (i, smp_opt) in song.samples.iter().enumerate() {
+        if let Some(smp) = smp_opt {
+            // Downmix to mono if needed for clean WAV export
+            let mono: Vec<f32> = if smp.channels >= 2 {
+                smp.data
+                    .chunks(smp.channels)
+                    .map(|c| c.iter().sum::<f32>() / c.len() as f32)
+                    .collect()
+            } else {
+                smp.data.clone()
+            };
+            let wav = encode_mono_wav_bytes(&mono, smp.sample_rate.round() as u32);
+            let name = format!("SampleData/Instrument{i:02}/Sample00.wav");
+            zip.start_file(&name, opts)
+                .map_err(|e| format!("ZIP-fel: {e}"))?;
+            zip.write_all(&wav).map_err(|e| format!("ZIP-fel: {e}"))?;
+        }
+    }
+
+    // 2. Group timeline lines into sequential patterns by order_idx
+    let mut order_groups: Vec<Vec<&XrnsLine>> = Vec::new();
+    for line in &song.timeline {
+        if let Some(last) = order_groups.last_mut() {
+            if last[0].order_idx == line.order_idx {
+                last.push(line);
+                continue;
+            }
+        }
+        order_groups.push(vec![line]);
+    }
+    if order_groups.is_empty() {
+        return Err("Låten har inga rader att spara".to_string());
+    }
+
+    // 3. Build Song.xml
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<RenoiseSong doc_version=\"70\">\n");
+    xml.push_str("  <GlobalSongData>\n");
+    xml.push_str(&format!("    <BeatsPerMin>{:.0}</BeatsPerMin>\n", song.bpm));
+    xml.push_str(&format!("    <LinesPerBeat>{}</LinesPerBeat>\n", song.lpb));
+    xml.push_str("    <TicksPerLine>12</TicksPerLine>\n");
+    xml.push_str(&format!("    <SongName>{}</SongName>\n", escape_xml(title)));
+    xml.push_str("  </GlobalSongData>\n");
+
+    xml.push_str("  <Instruments>\n");
+    for (i, smp_opt) in song.samples.iter().enumerate() {
+        let base_note = smp_opt.as_ref().map(|s| s.base_note).unwrap_or(48.0);
+        let vol = smp_opt.as_ref().map(|s| s.volume).unwrap_or(1.0);
+        xml.push_str("    <Instrument>\n");
+        xml.push_str(&format!("      <Name>Instrument {i:02}</Name>\n"));
+        xml.push_str("      <SampleGenerator>\n        <Samples>\n          <Sample>\n");
+        xml.push_str(&format!("            <Name>Sample {i:02}</Name>\n"));
+        xml.push_str(&format!("            <BaseNote>{base_note:.0}</BaseNote>\n"));
+        xml.push_str(&format!("            <Volume>{vol:.3}</Volume>\n"));
+        xml.push_str("            <LoopMode>Off</LoopMode>\n");
+        xml.push_str("          </Sample>\n        </Samples>\n      </SampleGenerator>\n");
+        xml.push_str("    </Instrument>\n");
+    }
+    xml.push_str("  </Instruments>\n");
+
+    xml.push_str("  <Tracks>\n");
+    for ch in 0..song.num_tracks {
+        xml.push_str("    <SequencerTrack type=\"SequencerTrack\">\n");
+        xml.push_str(&format!("      <Name>Track {:02}</Name>\n", ch + 1));
+        xml.push_str("      <NumberOfVisibleNoteColumns>1</NumberOfVisibleNoteColumns>\n");
+        xml.push_str("    </SequencerTrack>\n");
+    }
+    xml.push_str("    <SequencerMasterTrack type=\"SequencerMasterTrack\">\n      <Name>Master</Name>\n    </SequencerMasterTrack>\n");
+    xml.push_str("  </Tracks>\n");
+
+    xml.push_str("  <PatternPool>\n    <Patterns>\n");
+    for (p_idx, group) in order_groups.iter().enumerate() {
+        xml.push_str("      <Pattern>\n");
+        xml.push_str(&format!("        <NumberOfLines>{}</NumberOfLines>\n", group.len()));
+        xml.push_str(&format!("        <Name>Pattern {p_idx:02}</Name>\n"));
+        xml.push_str("        <Tracks>\n");
+        for ch in 0..song.num_tracks {
+            xml.push_str("          <PatternTrack type=\"PatternTrack\">\n            <Lines>\n");
+            for (r_idx, line) in group.iter().enumerate() {
+                if let Some(cell) = line.cells.get(ch) {
+                    if let Some(note) = cell.note {
+                        let note_s = if note < 0 {
+                            "OFF".to_string()
+                        } else {
+                            format_xrns_note_str(note)
+                        };
+                        let inst_idx = song
+                            .channel_override_instr
+                            .get(ch)
+                            .and_then(|o| *o)
+                            .or(cell.instrument)
+                            .unwrap_or(0);
+                        let inst_s = if note < 0 {
+                            "..".to_string()
+                        } else {
+                            format!("{inst_idx:02X}")
+                        };
+                        let vol_s = cell
+                            .volume
+                            .map(|v| format!("{:02X}", (v * 127.0).round() as u8))
+                            .unwrap_or_else(|| "..".to_string());
+                        xml.push_str(&format!(
+                            "              <Line index=\"{r_idx}\"><NoteColumns><NoteColumn><Note>{note_s}</Note><Instrument>{inst_s}</Instrument><Volume>{vol_s}</Volume></NoteColumn></NoteColumns></Line>\n"
+                        ));
+                    }
+                }
+            }
+            xml.push_str("            </Lines>\n          </PatternTrack>\n");
+        }
+        xml.push_str("        </Tracks>\n      </Pattern>\n");
+    }
+    xml.push_str("    </Patterns>\n  </PatternPool>\n");
+
+    xml.push_str("  <PatternSequence>\n    <SequenceEntries>\n");
+    for p_idx in 0..order_groups.len() {
+        xml.push_str(&format!(
+            "      <SequenceEntry><Pattern>{p_idx}</Pattern></SequenceEntry>\n"
+        ));
+    }
+    xml.push_str("    </SequenceEntries>\n  </PatternSequence>\n");
+    xml.push_str("</RenoiseSong>\n");
+
+    zip.start_file("Song.xml", opts)
+        .map_err(|e| format!("ZIP-fel: {e}"))?;
+    zip.write_all(xml.as_bytes())
+        .map_err(|e| format!("ZIP-fel: {e}"))?;
+    zip.finish().map_err(|e| format!("ZIP-fel: {e}"))?;
+
+    Ok(format!("Sparade Renoise-låt \"{title}.xrns\""))
 }
 
 fn find_child_text<'a>(

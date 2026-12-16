@@ -71,6 +71,11 @@ pub struct RebornApp {
     vst: Arc<SharedVst>,
     show_vst_params: bool,
     xrns_selected_inst: usize,
+    xrns_edit_mode: bool,
+    xrns_cursor_row: usize,
+    xrns_cursor_ch: usize,
+    xrns_edit_step: usize,
+    xrns_base_oct: i32,
 }
 
 impl RebornApp {
@@ -107,6 +112,11 @@ impl RebornApp {
             vst: shared_vst,
             show_vst_params: false,
             xrns_selected_inst: 0,
+            xrns_edit_mode: true,
+            xrns_cursor_row: 0,
+            xrns_cursor_ch: 0,
+            xrns_edit_step: 1,
+            xrns_base_oct: 4,
         }
     }
 
@@ -378,6 +388,18 @@ impl RebornApp {
                         .clicked()
                     {
                         self.handle_open_tracker_module();
+                    }
+                    if ui
+                        .button("Ny Renoise-låt")
+                        .on_hover_text("Skapa en ny tom .xrns-låt att editera direkt")
+                        .clicked()
+                    {
+                        let sr = self.shared.get_sample_rate();
+                        let msg = self.tracker.new_blank_xrns_session(sr);
+                        self.tracker_tab = TrackerTab::ModulePlayer;
+                        self.xrns_cursor_row = 0;
+                        self.xrns_cursor_ch = 0;
+                        self.status_text = Some((msg, false));
                     }
 
                     // Module Player Transport (always accessible in Tracker View)
@@ -795,21 +817,43 @@ impl RebornApp {
                         .color(Color32::from_rgb(135, 150, 168)),
                 );
                 ui.add_space(12.0);
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Öppna .xrns / .xm / .mod / .s3m / .it")
-                                .strong()
-                                .size(13.0)
-                                .color(Color32::WHITE),
+                ui.horizontal(|ui| {
+                    ui.add_space((ui.available_width() - 440.0).max(0.0) * 0.5);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Öppna .xrns / .xm / .mod / .s3m / .it")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(HEADER_BLUE)
+                            .min_size(Vec2::new(240.0, 34.0)),
                         )
-                        .fill(HEADER_BLUE)
-                        .min_size(Vec2::new(250.0, 34.0)),
-                    )
-                    .clicked()
-                {
-                    self.handle_open_tracker_module();
-                }
+                        .clicked()
+                    {
+                        self.handle_open_tracker_module();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Ny tom Renoise-låt (.xrns)")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(INK_DARK),
+                            )
+                            .fill(Color32::from_rgb(235, 195, 50))
+                            .min_size(Vec2::new(190.0, 34.0)),
+                        )
+                        .clicked()
+                    {
+                        let sr = self.shared.get_sample_rate();
+                        let msg = self.tracker.new_blank_xrns_session(sr);
+                        self.xrns_cursor_row = 0;
+                        self.xrns_cursor_ch = 0;
+                        self.status_text = Some((msg, false));
+                    }
+                });
             });
             return;
         };
@@ -874,12 +918,44 @@ impl RebornApp {
         let mut xrns_mute_ch: Option<usize> = None;
 
         if is_xrns {
+            // Full Renoise Song Edit Toolbar (EDIT, STEP, OCT, Inst, BPM, LPB, +Pattern, +Channel, Save .xrns)
+            let mut save_xrns_clicked = false;
+            let mut append_pat_clicked = false;
+            let mut add_ch_clicked = false;
+            let mut tempo_changed: Option<(f32, usize)> = None;
+
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Renoise-redigering: Vänsterklick cell = lägg till/höj not | Högerklick = ta bort not  |  Inst:")
-                        .size(10.0)
-                        .color(Color32::from_rgb(155, 200, 225)),
-                );
+                let edit_col = if self.xrns_edit_mode {
+                    HEADER_RED
+                } else {
+                    Color32::from_rgb(52, 58, 68)
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if self.xrns_edit_mode { "EDIT: ON" } else { "EDIT: OFF" })
+                                .strong()
+                                .size(10.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(edit_col),
+                    )
+                    .clicked()
+                {
+                    self.xrns_edit_mode = !self.xrns_edit_mode;
+                }
+
+                ui.label(RichText::new("STEP:").size(9.5).color(Color32::LIGHT_GRAY));
+                for st in 0..=4 {
+                    if ui.selectable_label(self.xrns_edit_step == st, format!("{st}")).clicked() {
+                        self.xrns_edit_step = st;
+                    }
+                }
+
+                ui.label(RichText::new("OCT:").size(9.5).color(Color32::LIGHT_GRAY));
+                ui.add(egui::DragValue::new(&mut self.xrns_base_oct).range(1..=7));
+
+                ui.label(RichText::new("INST:").size(9.5).color(Color32::LIGHT_GRAY));
                 let max_inst = info.num_instruments.saturating_sub(1);
                 if self.xrns_selected_inst > max_inst {
                     self.xrns_selected_inst = 0;
@@ -889,7 +965,75 @@ impl RebornApp {
                         .range(0..=max_inst)
                         .prefix("0x"),
                 );
+
+                if let Some(song) = &self.tracker.xrns_song {
+                    let mut bpm = song.bpm;
+                    let mut lpb = song.lpb;
+                    ui.separator();
+                    ui.label(RichText::new("BPM:").size(9.5).color(Color32::LIGHT_GRAY));
+                    let b_chg = ui.add(egui::DragValue::new(&mut bpm).range(40.0..=260.0)).changed();
+                    ui.label(RichText::new("LPB:").size(9.5).color(Color32::LIGHT_GRAY));
+                    let l_chg = ui.add(egui::DragValue::new(&mut lpb).range(1..=16)).changed();
+                    if b_chg || l_chg {
+                        tempo_changed = Some((bpm, lpb));
+                    }
+                }
+
+                ui.separator();
+                if ui.small_button("+ Pattern (64)").on_hover_text("Lägg till ett nytt 64-raders pattern i slutet").clicked() {
+                    append_pat_clicked = true;
+                }
+                if ui.small_button("+ Kanal").on_hover_text("Lägg till ett nytt spår (upp till 16)").clicked() {
+                    add_ch_clicked = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Spara .xrns").strong().size(10.0).color(Color32::WHITE))
+                            .fill(Color32::from_rgb(46, 150, 82)),
+                    )
+                    .clicked()
+                {
+                    save_xrns_clicked = true;
+                }
             });
+
+            if let Some((bpm, lpb)) = tempo_changed {
+                self.tracker.xrns_set_tempo(bpm, lpb);
+            }
+            if append_pat_clicked {
+                self.tracker.xrns_append_pattern(64);
+                self.status_text = Some(("Lade till nytt 64-raders pattern i Renoise-låten".to_string(), false));
+            }
+            if add_ch_clicked {
+                self.tracker.xrns_add_channel();
+                self.status_text = Some(("Lade till ny kanal i Renoise-låten".to_string(), false));
+            }
+            if save_xrns_clicked {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Spara redigerad Renoise-låt (.xrns)")
+                    .set_file_name("min_renoise_lat.xrns")
+                    .add_filter("Renoise Song (.xrns)", &["xrns"])
+                    .save_file()
+                {
+                    match self.tracker.xrns_save(&path) {
+                        Ok(msg) => self.status_text = Some((msg, false)),
+                        Err(err) => self.status_text = Some((err, true)),
+                    }
+                }
+            }
+
+            ui.label(
+                RichText::new("Tangenter (EDIT: ON): Z-M / Q-U = Noter | A = OFF | Del = Rensa | Pilar / PgUp / PgDn = Flytta markör | Space = Play/Pause")
+                    .size(9.5)
+                    .color(Color32::from_rgb(145, 175, 198)),
+            );
+
+            // Handle full Renoise QWERTY keyboard editing
+            if self.xrns_edit_mode {
+                let total_rows = info.rows.len();
+                self.handle_xrns_keyboard_input(ui.ctx(), total_rows, vis_ch);
+            }
+
             ui.add_space(4.0);
             egui::ScrollArea::horizontal()
                 .id_salt("xrns_ch_sound_bar")
@@ -967,11 +1111,17 @@ impl RebornApp {
             ui.add_space(4.0);
         }
 
-        // Centered scrolling window of 29 rows around the currently playing row (authentic FT2/ProTracker feel!)
+        // Centered scrolling window of 29 rows: follows live playback when playing, or edit cursor when paused!
         let total = info.rows.len();
+        let mod_playing = self.tracker.shared.playing.load(Ordering::Relaxed);
+        let focus_row = if is_xrns && !mod_playing {
+            self.xrns_cursor_row.min(total - 1)
+        } else {
+            cur_tl.min(total - 1)
+        };
         let center = cur_tl.min(total - 1);
         let half_win = 14usize;
-        let start = center.saturating_sub(half_win);
+        let start = focus_row.saturating_sub(half_win);
         let end = (start + 29).min(total);
 
         let mut seek_target: Option<usize> = None;
@@ -1036,17 +1186,28 @@ impl RebornApp {
                                 Color32::from_rgb(125, 235, 165)
                             };
                             if is_xrns {
+                                let is_cursor_cell =
+                                    idx == self.xrns_cursor_row && ch == self.xrns_cursor_ch;
+                                let cell_bg = if is_cursor_cell {
+                                    Color32::from_rgb(28, 118, 148)
+                                } else {
+                                    bg
+                                };
                                 let resp = ui
                                     .add(
                                         egui::Button::new(RichText::new(cell).monospace().size(11.5).color(c_col))
-                                            .fill(bg)
-                                            .frame(false),
+                                            .fill(cell_bg)
+                                            .frame(is_cursor_cell),
                                     )
-                                    .on_hover_text("Vänsterklick: lägg till / höj ton | Högerklick: ta bort not");
+                                    .on_hover_text("Vänsterklick: markera / lägg till not | Högerklick: ta bort not");
                                 if resp.clicked() {
+                                    self.xrns_cursor_row = idx;
+                                    self.xrns_cursor_ch = ch;
                                     cell_add_step = Some((idx, ch));
                                 }
                                 if resp.secondary_clicked() {
+                                    self.xrns_cursor_row = idx;
+                                    self.xrns_cursor_ch = ch;
                                     cell_delete = Some((idx, ch));
                                 }
                             } else {
@@ -1095,6 +1256,103 @@ impl RebornApp {
                     Err(err) => self.status_text = Some((err, true)),
                 }
             }
+        }
+    }
+
+    fn handle_xrns_keyboard_input(&mut self, ctx: &egui::Context, total_rows: usize, num_ch: usize) {
+        use egui::Key;
+        if total_rows == 0 || num_ch == 0 {
+            return;
+        }
+        self.xrns_cursor_row = self.xrns_cursor_row.min(total_rows - 1);
+        self.xrns_cursor_ch = self.xrns_cursor_ch.min(num_ch - 1);
+
+        let mut note_to_write: Option<Option<i32>> = None; // Some(Some(midi)) | Some(Some(-1)) | Some(None)
+        let mut advance = false;
+
+        ctx.input(|i| {
+            if i.key_pressed(Key::ArrowUp) {
+                self.xrns_cursor_row = (self.xrns_cursor_row + total_rows - 1) % total_rows;
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                self.xrns_cursor_row = (self.xrns_cursor_row + 1) % total_rows;
+            }
+            if i.key_pressed(Key::PageUp) {
+                self.xrns_cursor_row = self.xrns_cursor_row.saturating_sub(16);
+            }
+            if i.key_pressed(Key::PageDown) {
+                self.xrns_cursor_row = (self.xrns_cursor_row + 16).min(total_rows - 1);
+            }
+            if i.key_pressed(Key::ArrowLeft) {
+                self.xrns_cursor_ch = (self.xrns_cursor_ch + num_ch - 1) % num_ch;
+            }
+            if i.key_pressed(Key::ArrowRight) {
+                self.xrns_cursor_ch = (self.xrns_cursor_ch + 1) % num_ch;
+            }
+
+            if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                note_to_write = Some(None);
+                advance = true;
+                return;
+            }
+            if i.key_pressed(Key::A) {
+                note_to_write = Some(Some(-1)); // OFF
+                advance = true;
+                return;
+            }
+
+            let piano: [(Key, i32, i32); 24] = [
+                (Key::Z, 0, 0),
+                (Key::S, 1, 0),
+                (Key::X, 2, 0),
+                (Key::D, 3, 0),
+                (Key::C, 4, 0),
+                (Key::V, 5, 0),
+                (Key::G, 6, 0),
+                (Key::B, 7, 0),
+                (Key::H, 8, 0),
+                (Key::N, 9, 0),
+                (Key::J, 10, 0),
+                (Key::M, 11, 0),
+                (Key::Q, 0, 1),
+                (Key::Num2, 1, 1),
+                (Key::W, 2, 1),
+                (Key::Num3, 3, 1),
+                (Key::E, 4, 1),
+                (Key::R, 5, 1),
+                (Key::Num5, 6, 1),
+                (Key::T, 7, 1),
+                (Key::Num6, 8, 1),
+                (Key::Y, 9, 1),
+                (Key::Num7, 10, 1),
+                (Key::U, 11, 1),
+            ];
+
+            for (key, semi, oct_off) in piano {
+                if i.key_pressed(key) {
+                    let midi = ((self.xrns_base_oct + oct_off).clamp(0, 9) * 12 + semi).clamp(0, 119);
+                    note_to_write = Some(Some(midi));
+                    advance = true;
+                    break;
+                }
+            }
+        });
+
+        if let Some(n_opt) = note_to_write {
+            let inst = if n_opt.map(|n| n >= 0).unwrap_or(false) {
+                Some(self.xrns_selected_inst)
+            } else {
+                None
+            };
+            self.tracker.xrns_set_cell_exact(
+                self.xrns_cursor_row,
+                self.xrns_cursor_ch,
+                n_opt,
+                inst,
+            );
+        }
+        if advance {
+            self.xrns_cursor_row = (self.xrns_cursor_row + self.xrns_edit_step) % total_rows;
         }
     }
 }
