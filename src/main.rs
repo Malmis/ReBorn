@@ -7,6 +7,7 @@ mod rbs;
 mod sequencer;
 mod tracker;
 mod wav_export;
+mod xrns;
 
 use audio::{start_audio_stream, SharedAudio};
 use gui::RebornApp;

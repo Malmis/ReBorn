@@ -38,10 +38,11 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
   - Tryck **PLAY** i **SONG**-läge så spelas hela låten upp medan rattarna vrider sig själva i realtid.
 - **Reset reglage**: Återställer alla rattar, volymer och effekter till ursprungsläge.
 
-### Filstöd, Tracker, WAV-export & MIDI
+### Filstöd, Tracker, Renoise (.xrns), WAV-export & MIDI
 - **Inbyggd Tracker (`RACK` / `TRACKER`-vy)**:
-  - **REBORN 4-CH TRACKER**: Klassisk vertikal ProTracker-vy (`00–0F`) för att live-redigera alla 4 ReBorn-maskiner (noter, gate, Accent, Slide & trumslag).
-  - **MOD / XM / S3M / IT-spelare** (`xmrs` + `xmrsplayer`): Öppna och spela upp klassiska tracker-moduler (`.xm`, `.mod`, `.s3m`, `.it`, `.sid`, `.dw`) i äkta stereo med centrerad scrollande pattern-vy, klickbar seek-funktion, LED-visning (`ORD`, `PAT`, `ROW`, `BPM`) och egen `MOD VOL`-kontroll.
+  - **REBORN 4-CH TRACKER**: Klassisk vertikal Renoise/ProTracker-vy (`00–0F`) för att live-redigera alla 4 ReBorn-maskiner med **Renoise-tangentbordsinmatning** (`Z–M` / `Q–U` för piano-noter, `1–8` för trumslag, piltangenter, `Del`, `EDIT ON/OFF`, `STEP 0–4`, `OCT -1/0/+1`).
+  - **Renoise (`.xrns`) & Tracker-spelare (`.xm`, `.mod`, `.s3m`, `.it`, `.sid`, `.dw`)**: Öppna och spela upp både samplingsbaserade **Renoise `.xrns`**-filer (ZIP + `Song.xml` + FLAC/WAV-samplingar) och klassiska tracker-moduler i stereo med rullande flerkanals pattern-vy och klickbar seek-funktion.
+  - **Export XRNS**: Exportera dina ReBorn-patterns tillsammans med syntetiserade WAV-samplingar direkt som en giltig **Renoise `.xrns`**-fil för vidare redigering i Renoise!
 - **`.reborn` / `.json`**: Sparar och öppnar hela projektet förlustfritt (alla 8 patterns, reglagelägen, inspelad låt och automation).
 - **`.rbs` (Propellerhead ReBirth)**: Importstöd för både **ReBirth 2.x** (`CAT ` / `RB40` IFF-format) och **ReBirth 1.x** (`MThd` MIDI/SysEx).
 - **Export WAV**: Offline-renderar din inspelade låt (inklusive all automation) eller 4 takter av ditt nuvarande pattern direkt till en 16-bitars 44,1 kHz stereo `.wav`-fil.
@@ -69,12 +70,13 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
 
 ```text
 reborn/
-├── Cargo.toml           # Beroenden (eframe, cpal, midir, rfd, serde, xmrs, xmrsplayer)
+├── Cargo.toml           # Beroenden (eframe, cpal, midir, rfd, serde, xmrs, xmrsplayer, zip, roxmltree, claxon)
 ├── src/
 │   ├── main.rs          # Startpunkt och fönsterkonfiguration
 │   ├── audio.rs         # Ljudmotor (cpal WASAPI), mixer, MIDI & realtidsclocka
 │   ├── sequencer.rs     # Patterns, Song Mode, automation & ControlSnapshot
-│   ├── tracker.rs       # Tracker-modulspelare (.xm/.mod/.s3m/.it/.sid/.dw) & pattern-vy
+│   ├── tracker.rs       # Tracker-modulspelare (.xrns/.xm/.mod/.s3m/.it/.sid/.dw)
+│   ├── xrns.rs          # Renoise .xrns ZIP/XML/FLAC/WAV-import, uppspelning & export
 │   ├── rbs.rs           # Spara/öppna .reborn samt import av gamla .rbs-filer
 │   ├── wav_export.rs    # Offline-rendering till 16-bitars 44,1 kHz stereo WAV
 │   ├── midi.rs          # MIDI-ingång för live-spelning och CC-styrning (midir)

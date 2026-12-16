@@ -112,9 +112,19 @@ impl TrackerController {
     }
 
     pub fn load_file(&mut self, path: &Path, sample_rate: u32) -> Result<String, String> {
+        let is_xrns = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("xrns"))
+            .unwrap_or(false);
+
+        if is_xrns {
+            return self.load_xrns_file(path, sample_rate);
+        }
+
         let bytes = fs::read(path).map_err(|e| format!("Kunde inte läsa modulfilen: {e}"))?;
         let module = Module::load(&bytes)
-            .map_err(|e| format!("Kunde inte tolka tracker-fil (.xm/.mod/.s3m/.it): {e:?}"))?;
+            .map_err(|e| format!("Kunde inte tolka tracker-fil (.xm/.mod/.s3m/.it/.xrns): {e:?}"))?;
 
         self.stop_worker();
 
@@ -240,6 +250,95 @@ impl TrackerController {
 
         Ok(format!(
             "Öppnade {format} \"{title}\" ({num_channels} kanaler, {num_instruments} instrument)"
+        ))
+    }
+
+    fn load_xrns_file(&mut self, path: &Path, sample_rate: u32) -> Result<String, String> {
+        let (song, info) = crate::xrns::load_xrns(path)?;
+        self.stop_worker();
+
+        let title = info.title.clone();
+        let num_ch = info.num_channels;
+        let num_inst = info.num_instruments;
+        let bpm = song.bpm.round() as usize;
+
+        self.info = Some(info);
+        self.shared.current_timeline_idx.store(0, Ordering::Relaxed);
+        self.shared.current_order.store(0, Ordering::Relaxed);
+        self.shared.current_pattern.store(0, Ordering::Relaxed);
+        self.shared.current_row.store(0, Ordering::Relaxed);
+        self.shared.current_bpm.store(bpm, Ordering::Relaxed);
+        self.shared.pos_ms.store(0, Ordering::Relaxed);
+
+        let stop_sig = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_sig.clone();
+        let shared_clone = self.shared.clone();
+
+        let handle = thread::spawn(move || {
+            let mut player = crate::xrns::XrnsPlayer::new(song, sample_rate as f32);
+            let target_buf_frames = 2048usize;
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                if let Ok(mut seek) = shared_clone.seek_entry.try_lock() {
+                    if let Some(entry_idx) = seek.take() {
+                        player.goto_entry(entry_idx);
+                        if let Ok(mut buf) = shared_clone.buffer.lock() {
+                            buf.clear();
+                        }
+                    }
+                }
+
+                if !shared_clone.playing.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(12));
+                    continue;
+                }
+
+                let need = {
+                    let buf = shared_clone.buffer.lock().unwrap();
+                    target_buf_frames.saturating_sub(buf.len())
+                };
+
+                if need >= 128 {
+                    let mut chunk = Vec::with_capacity(need);
+                    for _ in 0..need {
+                        chunk.push(player.next_stereo());
+                    }
+
+                    shared_clone
+                        .current_timeline_idx
+                        .store(player.timeline_index(), Ordering::Relaxed);
+                    shared_clone
+                        .current_order
+                        .store(player.current_order(), Ordering::Relaxed);
+                    shared_clone
+                        .current_pattern
+                        .store(player.current_pattern(), Ordering::Relaxed);
+                    shared_clone
+                        .current_row
+                        .store(player.current_row(), Ordering::Relaxed);
+                    shared_clone
+                        .current_bpm
+                        .store(player.bpm(), Ordering::Relaxed);
+                    shared_clone.pos_ms.store(
+                        (player.position_seconds() * 1000.0) as usize,
+                        Ordering::Relaxed,
+                    );
+
+                    if let Ok(mut buf) = shared_clone.buffer.lock() {
+                        buf.extend(chunk);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(4));
+                }
+            }
+        });
+
+        self.stop_signal = Some(stop_sig);
+        self.worker = Some(handle);
+        self.shared.playing.store(true, Ordering::Relaxed);
+
+        Ok(format!(
+            "Öppnade Renoise XRNS \"{title}\" ({num_ch} spår, {num_inst} instrument)"
         ))
     }
 

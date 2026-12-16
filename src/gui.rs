@@ -10,6 +10,7 @@ use crate::sequencer::{
 };
 use crate::tracker::{SharedTracker, TrackerController};
 use crate::wav_export::export_wav;
+use crate::xrns::export_xrns;
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke, Ui, Vec2};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -61,6 +62,11 @@ pub struct RebornApp {
     tracker: TrackerController,
     view_mode: ViewMode,
     tracker_tab: TrackerTab,
+    tracker_edit_mode: bool,
+    tracker_cursor_row: usize,
+    tracker_cursor_ch: usize,
+    tracker_edit_step: usize,
+    tracker_base_oct: i8,
 }
 
 impl RebornApp {
@@ -76,7 +82,7 @@ impl RebornApp {
             audio_error,
             current_file: None,
             status_text: Some((
-                "Redo - öppna .rbs/.reborn/.xm/.mod/.it eller tryck PLAY".to_string(),
+                "Redo - öppna .rbs/.reborn/.xrns/.xm/.mod/.it eller tryck PLAY".to_string(),
                 false,
             )),
             pattern_clipboard: None,
@@ -88,6 +94,11 @@ impl RebornApp {
             tracker: TrackerController::new(shared_tracker),
             view_mode: ViewMode::Rack,
             tracker_tab: TrackerTab::RebornGrid,
+            tracker_edit_mode: true,
+            tracker_cursor_row: 0,
+            tracker_cursor_ch: 0,
+            tracker_edit_step: 1,
+            tracker_base_oct: 0,
         }
     }
 
@@ -140,11 +151,12 @@ impl RebornApp {
 
     fn handle_open(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Öppna ReBirth / Reborn / Tracker-fil")
+            .set_title("Öppna ReBirth / Reborn / Renoise / Tracker-fil")
             .add_filter(
                 "Alla låtformat",
-                &["rbs", "reborn", "json", "xm", "mod", "s3m", "it", "sid", "dw"],
+                &["rbs", "reborn", "json", "xrns", "xm", "mod", "s3m", "it", "sid", "dw"],
             )
+            .add_filter("Renoise Song (.xrns)", &["xrns"])
             .add_filter("Tracker-moduler (.xm/.mod/.s3m/.it)", &["xm", "mod", "s3m", "it", "sid", "dw"])
             .add_filter("ReBirth Song (.rbs)", &["rbs"])
             .add_filter("Reborn Song (.reborn)", &["reborn", "json"])
@@ -155,7 +167,7 @@ impl RebornApp {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if matches!(ext.as_str(), "xm" | "mod" | "s3m" | "it" | "sid" | "dw") {
+            if matches!(ext.as_str(), "xrns" | "xm" | "mod" | "s3m" | "it" | "sid" | "dw") {
                 self.load_tracker_path(&path);
                 return;
             }
@@ -175,11 +187,28 @@ impl RebornApp {
 
     fn handle_open_tracker_module(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Öppna Tracker-modul (.xm / .mod / .s3m / .it)")
-            .add_filter("Tracker-moduler", &["xm", "mod", "s3m", "it", "sid", "dw"])
+            .set_title("Öppna Renoise / Tracker-modul (.xrns / .xm / .mod / .s3m / .it)")
+            .add_filter(
+                "Renoise & Tracker-moduler",
+                &["xrns", "xm", "mod", "s3m", "it", "sid", "dw"],
+            )
             .pick_file()
         {
             self.load_tracker_path(&path);
+        }
+    }
+
+    fn handle_export_xrns(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportera som Renoise-fil (.xrns)")
+            .set_file_name("reborn_song.xrns")
+            .add_filter("Renoise Song (.xrns)", &["xrns"])
+            .save_file()
+        {
+            match export_xrns(&path, &self.params) {
+                Ok(msg) => self.status_text = Some((msg, false)),
+                Err(err) => self.status_text = Some((err, true)),
+            }
         }
     }
 
@@ -292,7 +321,7 @@ impl RebornApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("MOD / XM / S3M / IT PLAYER")
+                                RichText::new("RENOISE (.XRNS) / MOD / XM / IT")
                                     .strong()
                                     .size(10.5)
                                     .color(if is_mod { INK_DARK } else { Color32::WHITE }),
@@ -310,7 +339,7 @@ impl RebornApp {
 
                     ui.separator();
                     if ui
-                        .button("Öppna .xm / .mod / .s3m / .it")
+                        .button("Öppna .xrns / .xm / .mod / .it")
                         .clicked()
                     {
                         self.handle_open_tracker_module();
@@ -367,8 +396,72 @@ impl RebornApp {
             });
     }
 
-    /// Classic vertical ProTracker-style 4-channel editor for ReBorn's own 4 machines!
+    /// Classic vertical Renoise / ProTracker-style 4-channel editor with QWERTY piano entry!
     fn draw_reborn_4ch_tracker(&mut self, ui: &mut Ui, unit_pats: [usize; 4], current_step: usize) {
+        // Renoise-style Edit Mode, Edit Step & Octave controls
+        ui.horizontal(|ui| {
+            let edit_col = if self.tracker_edit_mode {
+                HEADER_RED
+            } else {
+                Color32::from_rgb(52, 58, 68)
+            };
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if self.tracker_edit_mode { "EDIT: ON" } else { "EDIT: OFF" })
+                            .strong()
+                            .size(10.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(edit_col),
+                )
+                .on_hover_text("Slå på/av Renoise-tangentbordsinmatning")
+                .clicked()
+            {
+                self.tracker_edit_mode = !self.tracker_edit_mode;
+            }
+
+            ui.separator();
+            ui.label(RichText::new("STEP:").size(10.0).color(Color32::LIGHT_GRAY));
+            for st in 0..=4 {
+                if ui
+                    .selectable_label(self.tracker_edit_step == st, format!("{st}"))
+                    .clicked()
+                {
+                    self.tracker_edit_step = st;
+                }
+            }
+
+            ui.separator();
+            ui.label(RichText::new("OCT:").size(10.0).color(Color32::LIGHT_GRAY));
+            for (oct, lbl) in [(-1, "-1"), (0, "0"), (1, "+1")] {
+                if ui.selectable_label(self.tracker_base_oct == oct, lbl).clicked() {
+                    self.tracker_base_oct = oct;
+                }
+            }
+
+            ui.separator();
+            if ui
+                .button("Exportera till Renoise (.xrns)")
+                .clicked()
+            {
+                self.handle_export_xrns();
+            }
+        });
+
+        ui.label(
+            RichText::new("Renoise-tangenter (när EDIT: ON): Z-M / Q-U = Piano-noter (CH01/CH02) | 1-8 = Trumslag (CH03/CH04) | Pilar = Markör | Del = Rensa | Space = Play/Stop")
+                .size(10.0)
+                .color(Color32::from_rgb(145, 165, 185)),
+        );
+
+        // Handle Renoise-style QWERTY keyboard note entry
+        if self.tracker_edit_mode {
+            self.handle_tracker_keyboard_input(ui.ctx(), unit_pats);
+        }
+
+        ui.add_space(4.0);
+
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!(
@@ -384,16 +477,11 @@ impl RebornApp {
                 ))
                 .monospace()
                 .strong()
-                .size(11.5)
+                .size(11.0)
                 .color(Color32::from_rgb(240, 205, 85)),
             );
         });
-        ui.label(
-            RichText::new("Tips: Klicka på not/gate för att redigera direkt i trackern (högerklick på not = -1 halvton). Tryck PLAY i toppmenyn för att lyssna.")
-                .size(10.5)
-                .color(Color32::from_rgb(145, 160, 178)),
-        );
-        ui.add_space(6.0);
+        ui.add_space(4.0);
 
         egui::Grid::new("reborn_4ch_tracker_grid")
             .striped(true)
@@ -401,50 +489,208 @@ impl RebornApp {
             .show(ui, |ui| {
                 // Header row
                 ui.label(RichText::new("ROW").monospace().strong().color(Color32::from_rgb(130, 185, 220)));
-                ui.label(RichText::new("CH01 (SYNTH 1)").monospace().strong().color(Color32::from_rgb(255, 145, 110)));
-                ui.label(RichText::new("CH02 (SYNTH 2)").monospace().strong().color(Color32::from_rgb(255, 205, 95)));
-                ui.label(RichText::new("CH03 (DRUM 1)").monospace().strong().color(Color32::from_rgb(245, 130, 55)));
-                ui.label(RichText::new("CH04 (DRUM 2)").monospace().strong().color(Color32::from_rgb(95, 185, 245)));
+                for (ch_i, (lbl, col)) in [
+                    ("CH01 (SYNTH 1)", Color32::from_rgb(255, 145, 110)),
+                    ("CH02 (SYNTH 2)", Color32::from_rgb(255, 205, 95)),
+                    ("CH03 (DRUM 1)", Color32::from_rgb(245, 130, 55)),
+                    ("CH04 (DRUM 2)", Color32::from_rgb(95, 185, 245)),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let sel = self.tracker_cursor_ch == ch_i;
+                    if ui
+                        .selectable_label(sel, RichText::new(*lbl).monospace().strong().color(*col))
+                        .clicked()
+                    {
+                        self.tracker_cursor_ch = ch_i;
+                    }
+                }
                 ui.end_row();
 
                 for row in 0..NUM_STEPS {
                     let is_now = self.params.seq.playing && row == current_step;
+                    let is_cur_row = self.tracker_cursor_row == row;
                     let row_col = if is_now {
                         Color32::from_rgb(255, 235, 70)
+                    } else if is_cur_row {
+                        Color32::from_rgb(80, 230, 255)
                     } else if row % 4 == 0 {
                         Color32::from_rgb(160, 220, 255)
                     } else {
                         Color32::from_rgb(120, 132, 148)
                     };
-                    ui.label(RichText::new(format!("{row:02X}")).monospace().strong().size(13.0).color(row_col));
+                    if ui
+                        .selectable_label(
+                            is_cur_row,
+                            RichText::new(format!("{row:02X}")).monospace().strong().size(13.0).color(row_col),
+                        )
+                        .clicked()
+                    {
+                        self.tracker_cursor_row = row;
+                    }
 
                     // CH01: Synth 1
                     ui.push_id(("trk_s1", row), |ui| {
+                        let is_cursor = self.tracker_cursor_row == row && self.tracker_cursor_ch == 0;
                         let s = &mut self.params.seq.patterns[unit_pats[0]].tb303_1[row];
-                        draw_tracker_synth_cell(ui, s, is_now);
+                        if draw_tracker_synth_cell(ui, s, is_now, is_cursor) {
+                            self.tracker_cursor_row = row;
+                            self.tracker_cursor_ch = 0;
+                        }
                     });
 
                     // CH02: Synth 2
                     ui.push_id(("trk_s2", row), |ui| {
+                        let is_cursor = self.tracker_cursor_row == row && self.tracker_cursor_ch == 1;
                         let s = &mut self.params.seq.patterns[unit_pats[1]].tb303_2[row];
-                        draw_tracker_synth_cell(ui, s, is_now);
+                        if draw_tracker_synth_cell(ui, s, is_now, is_cursor) {
+                            self.tracker_cursor_row = row;
+                            self.tracker_cursor_ch = 1;
+                        }
                     });
 
                     // CH03: Drum 1
                     ui.push_id(("trk_d1", row), |ui| {
+                        let is_cursor = self.tracker_cursor_row == row && self.tracker_cursor_ch == 2;
                         let d = &mut self.params.seq.patterns[unit_pats[2]].tr808;
-                        draw_tracker_drum_cell(ui, d, row, is_now, Color32::from_rgb(235, 115, 40));
+                        if draw_tracker_drum_cell(ui, d, row, is_now, is_cursor, Color32::from_rgb(235, 115, 40)) {
+                            self.tracker_cursor_row = row;
+                            self.tracker_cursor_ch = 2;
+                        }
                     });
 
                     // CH04: Drum 2
                     ui.push_id(("trk_d2", row), |ui| {
+                        let is_cursor = self.tracker_cursor_row == row && self.tracker_cursor_ch == 3;
                         let d = &mut self.params.seq.patterns[unit_pats[3]].tr909;
-                        draw_tracker_drum_cell(ui, d, row, is_now, Color32::from_rgb(75, 165, 235));
+                        if draw_tracker_drum_cell(ui, d, row, is_now, is_cursor, Color32::from_rgb(75, 165, 235)) {
+                            self.tracker_cursor_row = row;
+                            self.tracker_cursor_ch = 3;
+                        }
                     });
 
                     ui.end_row();
                 }
             });
+    }
+
+    fn handle_tracker_keyboard_input(&mut self, ctx: &egui::Context, unit_pats: [usize; 4]) {
+        use egui::Key;
+
+        ctx.input(|i| {
+            // Arrow navigation
+            if i.key_pressed(Key::ArrowUp) {
+                self.tracker_cursor_row = (self.tracker_cursor_row + NUM_STEPS - 1) % NUM_STEPS;
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                self.tracker_cursor_row = (self.tracker_cursor_row + 1) % NUM_STEPS;
+            }
+            if i.key_pressed(Key::ArrowLeft) {
+                self.tracker_cursor_ch = (self.tracker_cursor_ch + 3) % 4;
+            }
+            if i.key_pressed(Key::ArrowRight) {
+                self.tracker_cursor_ch = (self.tracker_cursor_ch + 1) % 4;
+            }
+            if i.key_pressed(Key::Space) {
+                self.params.seq.playing = !self.params.seq.playing;
+            }
+
+            let row = self.tracker_cursor_row;
+            let ch = self.tracker_cursor_ch;
+
+            // Delete / Backspace clears current cell
+            if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                match ch {
+                    0 => self.params.seq.patterns[unit_pats[0]].tb303_1[row].gate = false,
+                    1 => self.params.seq.patterns[unit_pats[1]].tb303_2[row].gate = false,
+                    2 => {
+                        for v in 0..NUM_DRUM_VOICES {
+                            self.params.seq.patterns[unit_pats[2]].tr808.steps[v][row] = false;
+                        }
+                    }
+                    3 => {
+                        for v in 0..NUM_DRUM_VOICES {
+                            self.params.seq.patterns[unit_pats[3]].tr909.steps[v][row] = false;
+                        }
+                    }
+                    _ => {}
+                }
+                self.tracker_cursor_row = (self.tracker_cursor_row + self.tracker_edit_step) % NUM_STEPS;
+                return;
+            }
+
+            if ch == 0 || ch == 1 {
+                // Classic Renoise / FT2 QWERTY piano mapping: (Key, semitone 0..11, oct_offset 0..1)
+                let piano: [(Key, u8, i8); 24] = [
+                    (Key::Z, 0, 0),
+                    (Key::S, 1, 0),
+                    (Key::X, 2, 0),
+                    (Key::D, 3, 0),
+                    (Key::C, 4, 0),
+                    (Key::V, 5, 0),
+                    (Key::G, 6, 0),
+                    (Key::B, 7, 0),
+                    (Key::H, 8, 0),
+                    (Key::N, 9, 0),
+                    (Key::J, 10, 0),
+                    (Key::M, 11, 0),
+                    (Key::Q, 0, 1),
+                    (Key::Num2, 1, 1),
+                    (Key::W, 2, 1),
+                    (Key::Num3, 3, 1),
+                    (Key::E, 4, 1),
+                    (Key::R, 5, 1),
+                    (Key::Num5, 6, 1),
+                    (Key::T, 7, 1),
+                    (Key::Num6, 8, 1),
+                    (Key::Y, 9, 1),
+                    (Key::Num7, 10, 1),
+                    (Key::U, 11, 1),
+                ];
+
+                for (key, semi, oct_off) in piano {
+                    if i.key_pressed(key) {
+                        let step = if ch == 0 {
+                            &mut self.params.seq.patterns[unit_pats[0]].tb303_1[row]
+                        } else {
+                            &mut self.params.seq.patterns[unit_pats[1]].tb303_2[row]
+                        };
+                        step.gate = true;
+                        step.note = semi;
+                        step.octave = (self.tracker_base_oct + oct_off).clamp(-1, 1);
+                        self.tracker_cursor_row =
+                            (self.tracker_cursor_row + self.tracker_edit_step) % NUM_STEPS;
+                        break;
+                    }
+                }
+            } else {
+                // Drum channels CH03 / CH04: Keys 1..8 toggle voices BD..OH
+                let drum_keys = [
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                    Key::Num6,
+                    Key::Num7,
+                    Key::Num8,
+                ];
+                for (v, &key) in drum_keys.iter().enumerate() {
+                    if i.key_pressed(key) {
+                        let dp = if ch == 2 {
+                            &mut self.params.seq.patterns[unit_pats[2]].tr808
+                        } else {
+                            &mut self.params.seq.patterns[unit_pats[3]].tr909
+                        };
+                        dp.steps[v][row] = !dp.steps[v][row];
+                        self.tracker_cursor_row =
+                            (self.tracker_cursor_row + self.tracker_edit_step) % NUM_STEPS;
+                        break;
+                    }
+                }
+            }
+        });
     }
 
     /// Live-scrolling ProTracker / FastTracker 2 module player view for .xm, .mod, .s3m, .it, .sid, .dw
@@ -460,7 +706,7 @@ impl RebornApp {
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Stöder .xm (FastTracker 2), .mod (Amiga ProTracker), .s3m (ScreamTracker 3), .it (Impulse Tracker), .sid (C64) & .dw")
+                    RichText::new("Stöder .xrns (Renoise), .xm (FastTracker 2), .mod (Amiga ProTracker), .s3m (ScreamTracker 3), .it (Impulse Tracker), .sid (C64) & .dw")
                         .size(12.0)
                         .color(Color32::from_rgb(135, 150, 168)),
                 );
@@ -468,13 +714,13 @@ impl RebornApp {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Öppna .xm / .mod / .s3m / .it")
+                            RichText::new("Öppna .xrns / .xm / .mod / .s3m / .it")
                                 .strong()
                                 .size(13.0)
                                 .color(Color32::WHITE),
                         )
                         .fill(HEADER_BLUE)
-                        .min_size(Vec2::new(220.0, 34.0)),
+                        .min_size(Vec2::new(250.0, 34.0)),
                     )
                     .clicked()
                 {
@@ -613,96 +859,115 @@ impl RebornApp {
     }
 }
 
-fn draw_tracker_synth_cell(ui: &mut Ui, step: &mut Tb303Step, is_now: bool) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let note_str = if step.gate {
-            let oct = 2 + step.octave as i32;
-            format!("{}{}", NOTE_NAMES[step.note as usize], oct)
-        } else {
-            "---".to_string()
-        };
-        let bg = if is_now {
-            Color32::from_rgb(45, 105, 165)
-        } else if step.gate {
-            Color32::from_rgb(36, 46, 58)
-        } else {
-            Color32::from_rgb(22, 26, 32)
-        };
-        let fg = if step.gate {
-            Color32::from_rgb(130, 240, 175)
-        } else {
-            Color32::from_rgb(80, 90, 104)
-        };
-        let r = ui
-            .add(
-                egui::Button::new(RichText::new(note_str).monospace().strong().size(12.0).color(fg))
-                    .min_size(Vec2::new(42.0, 20.0))
-                    .fill(bg),
-            )
-            .on_hover_text("Vänsterklick: byt ton / slå på | Högerklick: -1 halvton");
-        if r.clicked() {
-            if !step.gate {
-                step.gate = true;
+fn draw_tracker_synth_cell(
+    ui: &mut Ui,
+    step: &mut Tb303Step,
+    is_now: bool,
+    is_cursor: bool,
+) -> bool {
+    let mut interacted = false;
+    let frame_stroke = if is_cursor {
+        Stroke::new(1.5_f32, Color32::from_rgb(80, 230, 255))
+    } else {
+        Stroke::NONE
+    };
+    Frame::none().stroke(frame_stroke).inner_margin(Margin::same(1.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let note_str = if step.gate {
+                let oct = 2 + step.octave as i32;
+                format!("{}{}", NOTE_NAMES[step.note as usize], oct)
             } else {
-                step.note = (step.note + 1) % 12;
-            }
-        }
-        if r.secondary_clicked() {
-            if step.gate {
-                step.note = (step.note + 11) % 12;
-            }
-        }
-
-        if ui
-            .add(
-                egui::Button::new(
-                    RichText::new(if step.gate { "ON" } else { ".." })
-                        .monospace()
-                        .size(10.0)
-                        .color(Color32::WHITE),
+                "---".to_string()
+            };
+            let bg = if is_now {
+                Color32::from_rgb(45, 105, 165)
+            } else if step.gate {
+                Color32::from_rgb(36, 46, 58)
+            } else {
+                Color32::from_rgb(22, 26, 32)
+            };
+            let fg = if step.gate {
+                Color32::from_rgb(130, 240, 175)
+            } else {
+                Color32::from_rgb(80, 90, 104)
+            };
+            let r = ui
+                .add(
+                    egui::Button::new(RichText::new(note_str).monospace().strong().size(12.0).color(fg))
+                        .min_size(Vec2::new(42.0, 20.0))
+                        .fill(bg),
                 )
-                .min_size(Vec2::new(26.0, 20.0))
-                .fill(if step.gate {
-                    Color32::from_rgb(50, 130, 75)
+                .on_hover_text("Vänsterklick: byt ton / slå på | Högerklick: -1 halvton");
+            if r.clicked() {
+                interacted = true;
+                if !step.gate {
+                    step.gate = true;
                 } else {
-                    Color32::from_rgb(36, 40, 46)
-                }),
-            )
-            .clicked()
-        {
-            step.gate = !step.gate;
-        }
+                    step.note = (step.note + 1) % 12;
+                }
+            }
+            if r.secondary_clicked() {
+                interacted = true;
+                if step.gate {
+                    step.note = (step.note + 11) % 12;
+                }
+            }
 
-        if ui
-            .add(
-                egui::Button::new(RichText::new("A").monospace().size(10.0).color(Color32::WHITE))
-                    .min_size(Vec2::new(20.0, 20.0))
-                    .fill(if step.accent {
-                        Color32::from_rgb(220, 125, 30)
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(if step.gate { "ON" } else { ".." })
+                            .monospace()
+                            .size(10.0)
+                            .color(Color32::WHITE),
+                    )
+                    .min_size(Vec2::new(26.0, 20.0))
+                    .fill(if step.gate {
+                        Color32::from_rgb(50, 130, 75)
                     } else {
                         Color32::from_rgb(36, 40, 46)
                     }),
-            )
-            .clicked()
-        {
-            step.accent = !step.accent;
-        }
-        if ui
-            .add(
-                egui::Button::new(RichText::new("S").monospace().size(10.0).color(Color32::WHITE))
-                    .min_size(Vec2::new(20.0, 20.0))
-                    .fill(if step.slide {
-                        Color32::from_rgb(48, 135, 210)
-                    } else {
-                        Color32::from_rgb(36, 40, 46)
-                    }),
-            )
-            .clicked()
-        {
-            step.slide = !step.slide;
-        }
+                )
+                .clicked()
+            {
+                interacted = true;
+                step.gate = !step.gate;
+            }
+
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("A").monospace().size(10.0).color(Color32::WHITE))
+                        .min_size(Vec2::new(20.0, 20.0))
+                        .fill(if step.accent {
+                            Color32::from_rgb(220, 125, 30)
+                        } else {
+                            Color32::from_rgb(36, 40, 46)
+                        }),
+                )
+                .clicked()
+            {
+                interacted = true;
+                step.accent = !step.accent;
+            }
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("S").monospace().size(10.0).color(Color32::WHITE))
+                        .min_size(Vec2::new(20.0, 20.0))
+                        .fill(if step.slide {
+                            Color32::from_rgb(48, 135, 210)
+                        } else {
+                            Color32::from_rgb(36, 40, 46)
+                        }),
+                )
+                .clicked()
+            {
+                interacted = true;
+                step.slide = !step.slide;
+            }
+        });
     });
+    interacted
 }
 
 fn draw_tracker_drum_cell(
@@ -710,32 +975,43 @@ fn draw_tracker_drum_cell(
     pat: &mut DrumPattern,
     row: usize,
     is_now: bool,
+    is_cursor: bool,
     accent_col: Color32,
-) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for v in 0..NUM_DRUM_VOICES {
-            let on = pat.steps[v][row];
-            let bg = if is_now && on {
-                Color32::from_rgb(255, 230, 70)
-            } else if on {
-                accent_col
-            } else {
-                Color32::from_rgb(28, 32, 38)
-            };
-            let fg = if on { INK_DARK } else { Color32::from_rgb(85, 92, 102) };
-            if ui
-                .add(
-                    egui::Button::new(RichText::new(DRUM_NAMES[v]).monospace().size(9.5).color(fg))
-                        .min_size(Vec2::new(24.0, 20.0))
-                        .fill(bg),
-                )
-                .clicked()
-            {
-                pat.steps[v][row] = !on;
+) -> bool {
+    let mut interacted = false;
+    let frame_stroke = if is_cursor {
+        Stroke::new(1.5_f32, Color32::from_rgb(80, 230, 255))
+    } else {
+        Stroke::NONE
+    };
+    Frame::none().stroke(frame_stroke).inner_margin(Margin::same(1.0)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for v in 0..NUM_DRUM_VOICES {
+                let on = pat.steps[v][row];
+                let bg = if is_now && on {
+                    Color32::from_rgb(255, 230, 70)
+                } else if on {
+                    accent_col
+                } else {
+                    Color32::from_rgb(28, 32, 38)
+                };
+                let fg = if on { INK_DARK } else { Color32::from_rgb(85, 92, 102) };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(DRUM_NAMES[v]).monospace().size(9.5).color(fg))
+                            .min_size(Vec2::new(24.0, 20.0))
+                            .fill(bg),
+                    )
+                    .clicked()
+                {
+                    interacted = true;
+                    pat.steps[v][row] = !on;
+                }
             }
-        }
+        });
     });
+    interacted
 }
 
 impl eframe::App for RebornApp {
@@ -1025,6 +1301,13 @@ impl eframe::App for RebornApp {
                         .clicked()
                     {
                         self.handle_export_wav();
+                    }
+                    if ui
+                        .button("Export XRNS")
+                        .on_hover_text("Exportera patterns & samplingar till Renoise (.xrns)")
+                        .clicked()
+                    {
+                        self.handle_export_xrns();
                     }
                     if ui
                         .button("Reset")

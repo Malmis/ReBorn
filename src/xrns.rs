@@ -1,0 +1,931 @@
+use crate::audio::RackParams;
+use crate::dsp::drums::{DrumMachine, DRUM_NAMES, NUM_DRUM_VOICES};
+use crate::dsp::tb303::Tb303;
+use crate::sequencer::{NOTE_NAMES, NUM_PATTERNS, NUM_STEPS, PATTERN_NAMES};
+use crate::tracker::{TrackerInfo, TrackerRowView};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const NOTE_NAMES_XRNS: [&str; 12] = [
+    "C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-",
+];
+
+#[derive(Clone)]
+pub struct XrnsSample {
+    pub data: Vec<f32>, // mono/interleaved normalized PCM
+    pub channels: usize,
+    pub sample_rate: f32,
+    pub base_note: f32, // MIDI note (default 48 = C-4 in Renoise)
+    pub volume: f32,
+    pub loop_start: Option<usize>,
+    pub loop_end: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct XrnsCell {
+    pub note: Option<i32>, // Some(0..119) = note, Some(-1) = OFF, None = empty
+    pub instrument: Option<usize>,
+    pub volume: Option<f32>, // 0.0 .. 1.0
+    pub display: String,
+}
+
+impl Default for XrnsCell {
+    fn default() -> Self {
+        Self {
+            note: None,
+            instrument: None,
+            volume: None,
+            display: "--- -- ..".to_string(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct XrnsLine {
+    pub order_idx: usize,
+    pub pattern_idx: usize,
+    pub row_idx: usize,
+    pub cells: Vec<XrnsCell>,
+}
+
+#[derive(Clone)]
+pub struct XrnsSong {
+    pub bpm: f32,
+    pub lpb: usize,
+    pub num_tracks: usize,
+    pub samples: Vec<Option<XrnsSample>>,
+    pub timeline: Vec<XrnsLine>,
+}
+
+struct XrnsVoice {
+    active: bool,
+    releasing: bool,
+    instr: usize,
+    pos: f64,
+    step: f64,
+    vol: f32,
+    env: f32,
+}
+
+impl XrnsVoice {
+    fn new() -> Self {
+        Self {
+            active: false,
+            releasing: false,
+            instr: 0,
+            pos: 0.0,
+            step: 1.0,
+            vol: 1.0,
+            env: 1.0,
+        }
+    }
+}
+
+pub struct XrnsPlayer {
+    song: XrnsSong,
+    sample_rate: f32,
+    voices: Vec<XrnsVoice>,
+    line_idx: usize,
+    sample_counter: f64,
+    samples_per_line: f64,
+    total_samples: u64,
+    started: bool,
+}
+
+impl XrnsPlayer {
+    pub fn new(song: XrnsSong, sample_rate: f32) -> Self {
+        let num_ch = song.num_tracks.max(1);
+        let lpb = song.lpb.max(1) as f64;
+        let bpm = song.bpm.clamp(30.0, 300.0) as f64;
+        let samples_per_line = (60.0 / (bpm * lpb)) * sample_rate as f64;
+        Self {
+            song,
+            sample_rate,
+            voices: (0..num_ch).map(|_| XrnsVoice::new()).collect(),
+            line_idx: 0,
+            sample_counter: 0.0,
+            samples_per_line: samples_per_line.max(64.0),
+            total_samples: 0,
+            started: false,
+        }
+    }
+
+    pub fn goto_entry(&mut self, idx: usize) {
+        if !self.song.timeline.is_empty() {
+            self.line_idx = idx % self.song.timeline.len();
+        } else {
+            self.line_idx = 0;
+        }
+        self.sample_counter = 0.0;
+        self.started = false;
+        for v in &mut self.voices {
+            v.active = false;
+        }
+    }
+
+    pub fn timeline_index(&self) -> usize {
+        self.line_idx
+    }
+
+    pub fn current_order(&self) -> usize {
+        self.song
+            .timeline
+            .get(self.line_idx)
+            .map(|l| l.order_idx)
+            .unwrap_or(0)
+    }
+
+    pub fn current_pattern(&self) -> usize {
+        self.song
+            .timeline
+            .get(self.line_idx)
+            .map(|l| l.pattern_idx)
+            .unwrap_or(0)
+    }
+
+    pub fn current_row(&self) -> usize {
+        self.song
+            .timeline
+            .get(self.line_idx)
+            .map(|l| l.row_idx)
+            .unwrap_or(0)
+    }
+
+    pub fn bpm(&self) -> usize {
+        self.song.bpm.round() as usize
+    }
+
+    pub fn position_seconds(&self) -> f64 {
+        self.total_samples as f64 / self.sample_rate as f64
+    }
+
+    fn trigger_current_line(&mut self) {
+        let Some(line) = self.song.timeline.get(self.line_idx) else {
+            return;
+        };
+        for (ch, cell) in line.cells.iter().enumerate() {
+            if ch >= self.voices.len() {
+                break;
+            }
+            let voice = &mut self.voices[ch];
+            if let Some(note) = cell.note {
+                if note < 0 {
+                    // OFF
+                    voice.releasing = true;
+                } else {
+                    let instr_idx = cell.instrument.unwrap_or(voice.instr);
+                    if let Some(Some(smp)) = self.song.samples.get(instr_idx) {
+                        let ratio = 2.0_f64.powf((note as f64 - smp.base_note as f64) / 12.0);
+                        voice.active = true;
+                        voice.releasing = false;
+                        voice.instr = instr_idx;
+                        voice.pos = 0.0;
+                        voice.step = ratio * (smp.sample_rate as f64 / self.sample_rate as f64);
+                        voice.vol = cell.volume.unwrap_or(1.0) * smp.volume;
+                        voice.env = 1.0;
+                    }
+                }
+            } else if let Some(vol) = cell.volume {
+                voice.vol = vol;
+            }
+        }
+    }
+
+    pub fn next_stereo(&mut self) -> (f32, f32) {
+        if self.song.timeline.is_empty() {
+            return (0.0, 0.0);
+        }
+
+        if !self.started {
+            self.started = true;
+            self.trigger_current_line();
+        }
+
+        self.sample_counter += 1.0;
+        self.total_samples += 1;
+        if self.sample_counter >= self.samples_per_line {
+            self.sample_counter -= self.samples_per_line;
+            self.line_idx = (self.line_idx + 1) % self.song.timeline.len();
+            if self.line_idx == 0 {
+                self.total_samples = 0;
+            }
+            self.trigger_current_line();
+        }
+
+        let mut mix_l = 0.0_f32;
+        let mut mix_r = 0.0_f32;
+        let release_coeff = (-1.0 / (0.025 * self.sample_rate)).exp();
+
+        for voice in &mut self.voices {
+            if !voice.active {
+                continue;
+            }
+            let Some(Some(smp)) = self.song.samples.get(voice.instr) else {
+                voice.active = false;
+                continue;
+            };
+            let frames = smp.data.len() / smp.channels.max(1);
+            if frames < 2 {
+                voice.active = false;
+                continue;
+            }
+
+            let idx = voice.pos as usize;
+            if idx >= frames - 1 {
+                if let (Some(ls), Some(le)) = (smp.loop_start, smp.loop_end) {
+                    if le > ls && le <= frames {
+                        voice.pos = ls as f64 + (voice.pos - le as f64).max(0.0);
+                    } else {
+                        voice.active = false;
+                        continue;
+                    }
+                } else {
+                    voice.active = false;
+                    continue;
+                }
+            }
+
+            let i0 = (voice.pos as usize).min(frames - 2);
+            let frac = (voice.pos - i0 as f64) as f32;
+            let (l, r) = if smp.channels >= 2 {
+                let l0 = smp.data[i0 * 2];
+                let r0 = smp.data[i0 * 2 + 1];
+                let l1 = smp.data[(i0 + 1) * 2];
+                let r1 = smp.data[(i0 + 1) * 2 + 1];
+                (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+            } else {
+                let s0 = smp.data[i0];
+                let s1 = smp.data[i0 + 1];
+                let s = s0 + (s1 - s0) * frac;
+                (s, s)
+            };
+
+            if voice.releasing {
+                voice.env *= release_coeff;
+                if voice.env < 0.002 {
+                    voice.active = false;
+                }
+            }
+
+            let g = voice.vol * voice.env * 0.45;
+            mix_l += l * g;
+            mix_r += r * g;
+            voice.pos += voice.step;
+        }
+
+        (mix_l.tanh(), mix_r.tanh())
+    }
+}
+
+/// Load a Renoise `.xrns` ZIP song file into an `XrnsSong` + `TrackerInfo` for playback & viewing.
+pub fn load_xrns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
+    let file = File::open(path).map_err(|e| format!("Kunde inte öppna .xrns-filen: {e}"))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| format!("Ogiltigt .xrns ZIP-arkiv: {e}"))?;
+
+    // 1. Read Song.xml
+    let mut xml_text = String::new();
+    {
+        let mut song_xml = archive
+            .by_name("Song.xml")
+            .map_err(|_| "Saknar Song.xml i .xrns-arkivet".to_string())?;
+        song_xml
+            .read_to_string(&mut xml_text)
+            .map_err(|e| format!("Kunde inte läsa Song.xml: {e}"))?;
+    }
+
+    let doc = roxmltree::Document::parse(&xml_text)
+        .map_err(|e| format!("Kunde inte tolka Song.xml: {e}"))?;
+
+    let title = find_child_text(doc.root_element(), "GlobalSongData", "SongName")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Renoise Song")
+                .to_string()
+        });
+
+    let bpm = find_child_text(doc.root_element(), "GlobalSongData", "BeatsPerMin")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(125.0)
+        .clamp(30.0, 300.0);
+
+    let lpb = find_child_text(doc.root_element(), "GlobalSongData", "LinesPerBeat")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 32);
+
+    // 2. Parse instrument metadata (BaseNote, Volume, Loop)
+    let mut instr_meta: Vec<(f32, f32, Option<usize>, Option<usize>)> = Vec::new();
+    if let Some(instruments_node) = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("Instruments"))
+    {
+        for inst in instruments_node
+            .children()
+            .filter(|n| n.has_tag_name("Instrument"))
+        {
+            let mut base_note = 48.0_f32;
+            let mut vol = 1.0_f32;
+            let mut loop_start = None;
+            let mut loop_end = None;
+            if let Some(sample_node) = inst
+                .descendants()
+                .find(|n| n.has_tag_name("Sample"))
+            {
+                if let Some(bn) = direct_text(sample_node, "BaseNote")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                {
+                    base_note = bn;
+                }
+                if let Some(v) = direct_text(sample_node, "Volume")
+                    .and_then(|s| s.trim().parse::<f32>().ok())
+                {
+                    vol = v.clamp(0.0, 2.0);
+                }
+                let loop_mode = direct_text(sample_node, "LoopMode").unwrap_or("Off");
+                if loop_mode != "Off" {
+                    loop_start = direct_text(sample_node, "LoopStart")
+                        .and_then(|s| s.trim().parse::<usize>().ok());
+                    loop_end = direct_text(sample_node, "LoopEnd")
+                        .and_then(|s| s.trim().parse::<usize>().ok());
+                }
+            }
+            instr_meta.push((base_note, vol, loop_start, loop_end));
+        }
+    }
+
+    // 3. Load audio samples from SampleData/InstrumentXX/Sample00.{flac,wav}
+    let mut raw_samples: HashMap<usize, (Vec<f32>, usize, f32)> = HashMap::new();
+    for i in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(i) else {
+            continue;
+        };
+        let name = entry.name().replace('\\', "/");
+        if !name.starts_with("SampleData/") {
+            continue;
+        }
+        let Some(inst_idx) = parse_xrns_instrument_index(&name) else {
+            continue;
+        };
+        // Only load first sample (Sample0 / Sample00) per instrument if not loaded yet
+        if raw_samples.contains_key(&inst_idx) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if !lower.ends_with(".flac") && !lower.ends_with(".wav") {
+            continue;
+        }
+        let mut buf = Vec::new();
+        if entry.read_to_end(&mut buf).is_ok() {
+            let decoded = if lower.ends_with(".flac") {
+                decode_flac(&buf)
+            } else {
+                decode_wav(&buf)
+            };
+            if let Ok(pcm) = decoded {
+                raw_samples.insert(inst_idx, pcm);
+            }
+        }
+    }
+
+    let num_instruments = instr_meta
+        .len()
+        .max(raw_samples.keys().copied().max().map(|m| m + 1).unwrap_or(0));
+    let mut samples: Vec<Option<XrnsSample>> = vec![None; num_instruments];
+    for i in 0..num_instruments {
+        if let Some((data, channels, sample_rate)) = raw_samples.remove(&i) {
+            let (base_note, volume, loop_start, loop_end) =
+                instr_meta.get(i).copied().unwrap_or((48.0, 1.0, None, None));
+            samples[i] = Some(XrnsSample {
+                data,
+                channels,
+                sample_rate,
+                base_note,
+                volume,
+                loop_start,
+                loop_end,
+            });
+        }
+    }
+
+    // 4. Count SequencerTracks
+    let num_tracks = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("Tracks"))
+        .map(|t| {
+            t.children()
+                .filter(|n| n.has_tag_name("SequencerTrack"))
+                .count()
+        })
+        .unwrap_or(4)
+        .clamp(1, 16);
+
+    // 5. Parse PatternPool
+    let mut patterns: Vec<(usize, Vec<Vec<XrnsCell>>)> = Vec::new(); // (num_lines, [line][track])
+    if let Some(pool) = doc
+        .root_element()
+        .descendants()
+        .find(|n| n.has_tag_name("Patterns"))
+    {
+        for pat in pool.children().filter(|n| n.has_tag_name("Pattern")) {
+            let num_lines = direct_text(pat, "NumberOfLines")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(64)
+                .clamp(1, 512);
+            let mut grid = vec![vec![XrnsCell::default(); num_tracks]; num_lines];
+
+            if let Some(tracks_node) = pat.children().find(|n| n.has_tag_name("Tracks")) {
+                for (t_idx, trk) in tracks_node
+                    .children()
+                    .filter(|n| n.has_tag_name("PatternTrack"))
+                    .take(num_tracks)
+                    .enumerate()
+                {
+                    if let Some(lines_node) = trk.children().find(|n| n.has_tag_name("Lines")) {
+                        for line in lines_node.children().filter(|n| n.has_tag_name("Line")) {
+                            let row = line
+                                .attribute("index")
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if row >= num_lines {
+                                continue;
+                            }
+                            if let Some(nc) = line
+                                .descendants()
+                                .find(|n| n.has_tag_name("NoteColumn"))
+                            {
+                                let note_str = direct_text(nc, "Note").unwrap_or("---").trim();
+                                let inst_str = direct_text(nc, "Instrument").unwrap_or("..").trim();
+                                let vol_str = direct_text(nc, "Volume").unwrap_or("..").trim();
+
+                                let note_val = parse_xrns_note(note_str);
+                                let inst_val = usize::from_str_radix(inst_str, 16).ok();
+                                let vol_val = usize::from_str_radix(vol_str, 16)
+                                    .ok()
+                                    .map(|v| (v as f32 / 128.0).clamp(0.0, 1.0));
+
+                                let disp_note = if note_str.is_empty() { "---" } else { note_str };
+                                let disp_inst = if inst_str.is_empty() { ".." } else { inst_str };
+                                let disp_vol = if vol_str.is_empty() { ".." } else { vol_str };
+
+                                grid[row][t_idx] = XrnsCell {
+                                    note: note_val,
+                                    instrument: inst_val,
+                                    volume: vol_val,
+                                    display: format!("{disp_note} {disp_inst} {disp_vol}"),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            patterns.push((num_lines, grid));
+        }
+    }
+
+    // 6. Parse PatternSequence (order list)
+    let mut order_list: Vec<usize> = Vec::new();
+    if let Some(seq) = doc
+        .root_element()
+        .descendants()
+        .find(|n| n.has_tag_name("SequenceEntries"))
+    {
+        for entry in seq
+            .children()
+            .filter(|n| n.has_tag_name("SequenceEntry"))
+        {
+            if let Some(p) = direct_text(entry, "Pattern")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+            {
+                if p < patterns.len() {
+                    order_list.push(p);
+                }
+            }
+        }
+    }
+    if order_list.is_empty() && !patterns.is_empty() {
+        order_list.push(0);
+    }
+
+    // 7. Build linearised timeline + TrackerInfo rows
+    let mut timeline = Vec::new();
+    let mut view_rows = Vec::new();
+    for (ord_idx, &pat_idx) in order_list.iter().enumerate() {
+        let (num_lines, grid) = &patterns[pat_idx];
+        for row_idx in 0..*num_lines {
+            let cells = grid[row_idx].clone();
+            let display_cells: Vec<String> = cells.iter().map(|c| c.display.clone()).collect();
+            timeline.push(XrnsLine {
+                order_idx: ord_idx,
+                pattern_idx: pat_idx,
+                row_idx,
+                cells,
+            });
+            view_rows.push(TrackerRowView {
+                order_idx: ord_idx,
+                pattern_idx: pat_idx,
+                row_idx,
+                cells: display_cells,
+            });
+        }
+    }
+
+    let duration_secs = (timeline.len() as f64) * (60.0 / (bpm as f64 * lpb as f64));
+
+    let song = XrnsSong {
+        bpm,
+        lpb,
+        num_tracks,
+        samples,
+        timeline,
+    };
+
+    let info = TrackerInfo {
+        title,
+        format: "XRNS (Renoise)".to_string(),
+        num_channels: num_tracks,
+        num_instruments,
+        duration_secs,
+        rows: view_rows,
+    };
+
+    Ok((song, info))
+}
+
+/// Export ReBorn RB-338 patterns & synthesized instrument one-shots as a real Renoise `.xrns` file!
+pub fn export_xrns(path: &Path, params: &RackParams) -> Result<String, String> {
+    let file = File::create(path).map_err(|e| format!("Kunde inte skapa .xrns-fil: {e}"))?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ReBorn Song");
+
+    let sr = 44_100u32;
+
+    // 1. Render 10 real synthesized WAV samples:
+    // Instrument 00: Synth #1 (C-3)
+    // Instrument 01: Synth #2 (C-3)
+    // Instrument 02..09: Drum #1 voices (BD..OH)
+    let mut inst_names: Vec<String> = Vec::new();
+    inst_names.push(format!("{} #1", params.tb303_1.model.name()));
+    inst_names.push(format!("{} #2", params.tb303_2.model.name()));
+    for v in 0..NUM_DRUM_VOICES {
+        inst_names.push(format!("{} {}", params.tr808.model.name(), DRUM_NAMES[v]));
+    }
+
+    // Write SampleData/InstrumentXX/Sample00.wav
+    let s1_wav = render_synth_oneshot_wav(&params.tb303_1, sr);
+    zip.start_file("SampleData/Instrument00/Sample00.wav", opts)
+        .map_err(|e| format!("ZIP-fel: {e}"))?;
+    zip.write_all(&s1_wav).map_err(|e| format!("ZIP-fel: {e}"))?;
+
+    let s2_wav = render_synth_oneshot_wav(&params.tb303_2, sr);
+    zip.start_file("SampleData/Instrument01/Sample00.wav", opts)
+        .map_err(|e| format!("ZIP-fel: {e}"))?;
+    zip.write_all(&s2_wav).map_err(|e| format!("ZIP-fel: {e}"))?;
+
+    for v in 0..NUM_DRUM_VOICES {
+        let drum_wav = render_drum_oneshot_wav(&params.tr808, v, sr);
+        let entry_name = format!("SampleData/Instrument{:02}/Sample00.wav", v + 2);
+        zip.start_file(&entry_name, opts)
+            .map_err(|e| format!("ZIP-fel: {e}"))?;
+        zip.write_all(&drum_wav)
+            .map_err(|e| format!("ZIP-fel: {e}"))?;
+    }
+
+    // 2. Build valid Renoise Song.xml (doc_version="70")
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str("<RenoiseSong doc_version=\"70\">\n");
+    xml.push_str("  <GlobalSongData>\n");
+    xml.push_str(&format!("    <BeatsPerMin>{:.0}</BeatsPerMin>\n", params.seq.bpm));
+    xml.push_str("    <LinesPerBeat>4</LinesPerBeat>\n");
+    xml.push_str("    <TicksPerLine>12</TicksPerLine>\n");
+    xml.push_str(&format!("    <SongName>{}</SongName>\n", escape_xml(title)));
+    xml.push_str("  </GlobalSongData>\n");
+
+    // Instruments
+    xml.push_str("  <Instruments>\n");
+    for (idx, name) in inst_names.iter().enumerate() {
+        let base_note = if idx < 2 { 36 } else { 48 }; // C-3 for synths, C-4 for drums
+        xml.push_str("    <Instrument>\n");
+        xml.push_str(&format!("      <Name>{}</Name>\n", escape_xml(name)));
+        xml.push_str("      <SampleGenerator>\n        <Samples>\n          <Sample>\n");
+        xml.push_str(&format!("            <Name>{}</Name>\n", escape_xml(name)));
+        xml.push_str(&format!("            <BaseNote>{base_note}</BaseNote>\n"));
+        xml.push_str("            <Volume>1.0</Volume>\n");
+        xml.push_str("            <LoopMode>Off</LoopMode>\n");
+        xml.push_str("          </Sample>\n        </Samples>\n      </SampleGenerator>\n");
+        xml.push_str("    </Instrument>\n");
+    }
+    xml.push_str("  </Instruments>\n");
+
+    // 4 SequencerTracks
+    xml.push_str("  <Tracks>\n");
+    for tname in [
+        format!("{} #1", params.tb303_1.model.name()),
+        format!("{} #2", params.tb303_2.model.name()),
+        params.tr808.model.name().to_string(),
+        params.tr909.model.name().to_string(),
+    ] {
+        xml.push_str("    <SequencerTrack type=\"SequencerTrack\">\n");
+        xml.push_str(&format!("      <Name>{}</Name>\n", escape_xml(&tname)));
+        xml.push_str("      <NumberOfVisibleNoteColumns>1</NumberOfVisibleNoteColumns>\n");
+        xml.push_str("    </SequencerTrack>\n");
+    }
+    xml.push_str("    <SequencerMasterTrack type=\"SequencerMasterTrack\">\n      <Name>Master</Name>\n    </SequencerMasterTrack>\n");
+    xml.push_str("  </Tracks>\n");
+
+    // PatternPool (all 8 ReBorn patterns A1..B4)
+    xml.push_str("  <PatternPool>\n    <Patterns>\n");
+    for p_idx in 0..NUM_PATTERNS {
+        let pat = &params.seq.patterns[p_idx];
+        xml.push_str("      <Pattern>\n");
+        xml.push_str(&format!("        <NumberOfLines>{NUM_STEPS}</NumberOfLines>\n"));
+        xml.push_str(&format!("        <Name>{}</Name>\n", PATTERN_NAMES[p_idx]));
+        xml.push_str("        <Tracks>\n");
+
+        // Track 0: Synth 1
+        xml.push_str("          <PatternTrack type=\"PatternTrack\">\n            <Lines>\n");
+        for row in 0..NUM_STEPS {
+            let s = pat.tb303_1[row];
+            if s.gate {
+                let n = format_reborn_xrns_note(s.note, s.octave);
+                let vol = if s.accent { "7F" } else { "58" };
+                xml.push_str(&format!(
+                    "              <Line index=\"{row}\"><NoteColumns><NoteColumn><Note>{n}</Note><Instrument>00</Instrument><Volume>{vol}</Volume></NoteColumn></NoteColumns></Line>\n"
+                ));
+            }
+        }
+        xml.push_str("            </Lines>\n          </PatternTrack>\n");
+
+        // Track 1: Synth 2
+        xml.push_str("          <PatternTrack type=\"PatternTrack\">\n            <Lines>\n");
+        for row in 0..NUM_STEPS {
+            let s = pat.tb303_2[row];
+            if s.gate {
+                let n = format_reborn_xrns_note(s.note, s.octave);
+                let vol = if s.accent { "7F" } else { "58" };
+                xml.push_str(&format!(
+                    "              <Line index=\"{row}\"><NoteColumns><NoteColumn><Note>{n}</Note><Instrument>01</Instrument><Volume>{vol}</Volume></NoteColumn></NoteColumns></Line>\n"
+                ));
+            }
+        }
+        xml.push_str("            </Lines>\n          </PatternTrack>\n");
+
+        // Track 2: Drum 1 (TR-808)
+        xml.push_str("          <PatternTrack type=\"PatternTrack\">\n            <Lines>\n");
+        for row in 0..NUM_STEPS {
+            if let Some(v) = (0..NUM_DRUM_VOICES).find(|&v| pat.tr808.steps[v][row]) {
+                let vol = if pat.tr808.accent[row] { "7F" } else { "60" };
+                xml.push_str(&format!(
+                    "              <Line index=\"{row}\"><NoteColumns><NoteColumn><Note>C-4</Note><Instrument>{:02X}</Instrument><Volume>{vol}</Volume></NoteColumn></NoteColumns></Line>\n",
+                    v + 2
+                ));
+            }
+        }
+        xml.push_str("            </Lines>\n          </PatternTrack>\n");
+
+        // Track 3: Drum 2 (TR-909)
+        xml.push_str("          <PatternTrack type=\"PatternTrack\">\n            <Lines>\n");
+        for row in 0..NUM_STEPS {
+            if let Some(v) = (0..NUM_DRUM_VOICES).find(|&v| pat.tr909.steps[v][row]) {
+                let vol = if pat.tr909.accent[row] { "7F" } else { "60" };
+                xml.push_str(&format!(
+                    "              <Line index=\"{row}\"><NoteColumns><NoteColumn><Note>C-4</Note><Instrument>{:02X}</Instrument><Volume>{vol}</Volume></NoteColumn></NoteColumns></Line>\n",
+                    v + 2
+                ));
+            }
+        }
+        xml.push_str("            </Lines>\n          </PatternTrack>\n");
+
+        xml.push_str("        </Tracks>\n      </Pattern>\n");
+    }
+    xml.push_str("    </Patterns>\n  </PatternPool>\n");
+
+    // PatternSequence
+    xml.push_str("  <PatternSequence>\n    <SequenceEntries>\n");
+    if !params.seq.song_bars.is_empty() {
+        for bar in &params.seq.song_bars {
+            xml.push_str(&format!(
+                "      <SequenceEntry><Pattern>{}</Pattern></SequenceEntry>\n",
+                bar[0].min(NUM_PATTERNS - 1)
+            ));
+        }
+    } else {
+        xml.push_str(&format!(
+            "      <SequenceEntry><Pattern>{}</Pattern></SequenceEntry>\n",
+            params.seq.current_pattern.min(NUM_PATTERNS - 1)
+        ));
+    }
+    xml.push_str("    </SequenceEntries>\n  </PatternSequence>\n");
+    xml.push_str("</RenoiseSong>\n");
+
+    zip.start_file("Song.xml", opts)
+        .map_err(|e| format!("ZIP-fel: {e}"))?;
+    zip.write_all(xml.as_bytes())
+        .map_err(|e| format!("ZIP-fel: {e}"))?;
+    zip.finish().map_err(|e| format!("ZIP-fel: {e}"))?;
+
+    Ok(format!("Exporterade Renoise-fil \"{title}.xrns\" (inkl. samplingar & patterns)"))
+}
+
+// === Helper functions ===
+
+fn find_child_text<'a>(
+    root: roxmltree::Node<'a, 'a>,
+    section: &str,
+    tag: &str,
+) -> Option<&'a str> {
+    root.children()
+        .find(|n| n.has_tag_name(section))
+        .and_then(|sec| direct_text(sec, tag))
+}
+
+fn direct_text<'a>(parent: roxmltree::Node<'a, 'a>, tag: &str) -> Option<&'a str> {
+    parent
+        .children()
+        .find(|n| n.has_tag_name(tag))
+        .and_then(|n| n.text())
+}
+
+fn parse_xrns_instrument_index(path: &str) -> Option<usize> {
+    // Matches SampleData/Instrument00.../Sample...
+    let after = path.strip_prefix("SampleData/Instrument")?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+fn parse_xrns_note(s: &str) -> Option<i32> {
+    if s == "OFF" {
+        return Some(-1);
+    }
+    if s.len() != 3 || s == "---" {
+        return None;
+    }
+    let prefix = &s[0..2];
+    let oct = s[2..3].parse::<i32>().ok()?;
+    let semi = NOTE_NAMES_XRNS.iter().position(|&n| n == prefix)? as i32;
+    Some(oct * 12 + semi)
+}
+
+fn format_reborn_xrns_note(note: u8, octave: i8) -> String {
+    let oct = (3 + octave as i32).clamp(0, 9);
+    let n = NOTE_NAMES[(note % 12) as usize];
+    if n.len() == 1 {
+        format!("{n}-{oct}")
+    } else {
+        format!("{n}{oct}")
+    }
+}
+
+fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn decode_flac(bytes: &[u8]) -> Result<(Vec<f32>, usize, f32), String> {
+    let mut reader = claxon::FlacReader::new(Cursor::new(bytes))
+        .map_err(|e| format!("FLAC-fel: {e}"))?;
+    let info = reader.streaminfo();
+    let channels = info.channels as usize;
+    let sr = info.sample_rate as f32;
+    let scale = (1u64 << (info.bits_per_sample.saturating_sub(1))) as f32;
+    let mut out = Vec::new();
+    for s in reader.samples() {
+        if let Ok(v) = s {
+            out.push((v as f32 / scale).clamp(-1.0, 1.0));
+        }
+    }
+    Ok((out, channels.max(1), sr))
+}
+
+fn decode_wav(bytes: &[u8]) -> Result<(Vec<f32>, usize, f32), String> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("Ogiltig WAV".to_string());
+    }
+    let mut pos = 12usize;
+    let mut channels = 1usize;
+    let mut sr = 44_100.0_f32;
+    let mut bits = 16u16;
+    let mut audio_fmt = 1u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let end = (pos + size).min(bytes.len());
+        if id == b"fmt " && end - pos >= 16 {
+            audio_fmt = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+            channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            sr = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as f32;
+            bits = u16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+        } else if id == b"data" {
+            data_slice = Some(&bytes[pos..end]);
+        }
+        pos = end + (size & 1);
+    }
+
+    let data = data_slice.ok_or_else(|| "Saknar data-chunk i WAV".to_string())?;
+    let mut out = Vec::new();
+    match (audio_fmt, bits) {
+        (1, 16) => {
+            for c in data.chunks_exact(2) {
+                let v = i16::from_le_bytes([c[0], c[1]]);
+                out.push(v as f32 / 32768.0);
+            }
+        }
+        (1, 24) => {
+            for c in data.chunks_exact(3) {
+                let raw = ((c[2] as i32) << 24 | (c[1] as i32) << 16 | (c[0] as i32) << 8) >> 8;
+                out.push(raw as f32 / 8_388_608.0);
+            }
+        }
+        (3, 32) => {
+            for c in data.chunks_exact(4) {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                out.push(v.clamp(-1.0, 1.0));
+            }
+        }
+        _ => return Err(format!("WAV-format stöds ej (fmt={audio_fmt}, bits={bits})")),
+    }
+    Ok((out, channels.max(1), sr))
+}
+
+fn encode_mono_wav_bytes(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let v = (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn render_synth_oneshot_wav(params: &crate::dsp::tb303::Tb303Params, sr: u32) -> Vec<u8> {
+    let mut synth = Tb303::new(sr as f32);
+    synth.trigger(36.0, false, false); // C-3
+    let total = (sr as f32 * 0.45) as usize;
+    let rel = (sr as f32 * 0.30) as usize;
+    let mut pcm = Vec::with_capacity(total);
+    for i in 0..total {
+        if i == rel {
+            synth.release();
+        }
+        pcm.push(synth.process(params));
+    }
+    encode_mono_wav_bytes(&pcm, sr)
+}
+
+fn render_drum_oneshot_wav(
+    params: &crate::dsp::drums::DrumParams,
+    voice: usize,
+    sr: u32,
+) -> Vec<u8> {
+    let mut dm = DrumMachine::new(params.model, sr as f32);
+    dm.trigger(voice, false);
+    let total = (sr as f32 * 0.45) as usize;
+    let mut pcm = Vec::with_capacity(total);
+    for _ in 0..total {
+        pcm.push(dm.process(params));
+    }
+    encode_mono_wav_bytes(&pcm, sr)
+}
