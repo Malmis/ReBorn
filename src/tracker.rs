@@ -41,6 +41,7 @@ pub struct SharedTracker {
     pub current_bpm: AtomicUsize,
     pub pos_ms: AtomicUsize,
     pub seek_entry: Mutex<Option<usize>>,
+    pub xrns_commands: Mutex<Vec<crate::xrns::XrnsCommand>>,
 }
 
 impl SharedTracker {
@@ -56,6 +57,7 @@ impl SharedTracker {
             current_bpm: AtomicUsize::new(125),
             pos_ms: AtomicUsize::new(0),
             seek_entry: Mutex::new(None),
+            xrns_commands: Mutex::new(Vec::new()),
         })
     }
 
@@ -84,6 +86,8 @@ impl SharedTracker {
 pub struct TrackerController {
     pub shared: Arc<SharedTracker>,
     pub info: Option<TrackerInfo>,
+    pub xrns_channel_muted: Vec<bool>,
+    pub xrns_channel_custom: Vec<Option<String>>,
     stop_signal: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -93,9 +97,18 @@ impl TrackerController {
         Self {
             shared,
             info: None,
+            xrns_channel_muted: Vec::new(),
+            xrns_channel_custom: Vec::new(),
             stop_signal: None,
             worker: None,
         }
+    }
+
+    pub fn is_xrns(&self) -> bool {
+        self.info
+            .as_ref()
+            .map(|i| i.format.contains("XRNS"))
+            .unwrap_or(false)
     }
 
     pub fn stop_worker(&mut self) {
@@ -263,6 +276,11 @@ impl TrackerController {
         let bpm = song.bpm.round() as usize;
 
         self.info = Some(info);
+        self.xrns_channel_muted = vec![false; num_ch];
+        self.xrns_channel_custom = vec![None; num_ch];
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.clear();
+        }
         self.shared.current_timeline_idx.store(0, Ordering::Relaxed);
         self.shared.current_order.store(0, Ordering::Relaxed);
         self.shared.current_pattern.store(0, Ordering::Relaxed);
@@ -279,6 +297,11 @@ impl TrackerController {
             let target_buf_frames = 2048usize;
 
             while !stop_clone.load(Ordering::Relaxed) {
+                if let Ok(mut cmds) = shared_clone.xrns_commands.try_lock() {
+                    for cmd in cmds.drain(..) {
+                        player.apply_command(cmd);
+                    }
+                }
                 if let Ok(mut seek) = shared_clone.seek_entry.try_lock() {
                     if let Some(entry_idx) = seek.take() {
                         player.goto_entry(entry_idx);
@@ -361,6 +384,106 @@ impl TrackerController {
     pub fn seek_to_timeline_row(&mut self, entry_idx: usize) {
         if let Ok(mut seek) = self.shared.seek_entry.lock() {
             *seek = Some(entry_idx);
+        }
+    }
+
+    /// Left-click on an XRNS cell: adds C-4 (with `instr`) if empty, or steps pitch +1 semitone
+    pub fn xrns_add_or_step_cell(&mut self, timeline_idx: usize, ch: usize, instr: usize) {
+        let Some(info) = self.info.as_mut() else {
+            return;
+        };
+        let Some(row) = info.rows.get_mut(timeline_idx) else {
+            return;
+        };
+        let Some(cell_str) = row.cells.get_mut(ch) else {
+            return;
+        };
+
+        let existing_note = cell_str
+            .split_whitespace()
+            .next()
+            .and_then(crate::xrns::parse_xrns_note_public)
+            .filter(|&n| n >= 0);
+
+        let new_note = match existing_note {
+            Some(n) => (n + 1) % 96,
+            None => 48, // C-4
+        };
+        *cell_str = format!(
+            "{} {:02X} 7F",
+            crate::xrns::format_xrns_note_str(new_note),
+            instr
+        );
+
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::SetCell {
+                timeline_idx,
+                ch,
+                note: Some(new_note),
+                instrument: Some(instr),
+            });
+        }
+    }
+
+    /// Right-click on an XRNS cell: removes note from that cell
+    pub fn xrns_delete_cell(&mut self, timeline_idx: usize, ch: usize) {
+        let Some(info) = self.info.as_mut() else {
+            return;
+        };
+        if let Some(row) = info.rows.get_mut(timeline_idx) {
+            if let Some(cell_str) = row.cells.get_mut(ch) {
+                *cell_str = "--- .. ..".to_string();
+            }
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::SetCell {
+                timeline_idx,
+                ch,
+                note: None,
+                instrument: None,
+            });
+        }
+    }
+
+    pub fn xrns_clear_channel(&mut self, ch: usize) {
+        if let Some(info) = self.info.as_mut() {
+            for row in &mut info.rows {
+                if let Some(cell_str) = row.cells.get_mut(ch) {
+                    *cell_str = "--- .. ..".to_string();
+                }
+            }
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::ClearChannel { ch });
+        }
+    }
+
+    pub fn xrns_toggle_mute(&mut self, ch: usize) {
+        if let Some(m) = self.xrns_channel_muted.get_mut(ch) {
+            *m = !*m;
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::ToggleMute { ch });
+        }
+    }
+
+    pub fn xrns_set_channel_sample(&mut self, ch: usize, path: &Path) -> Result<String, String> {
+        let (name, sample) = crate::xrns::load_custom_xrns_sample(path)?;
+        if ch < self.xrns_channel_custom.len() {
+            self.xrns_channel_custom[ch] = Some(name.clone());
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::SetChannelSample { ch, sample });
+        }
+        Ok(format!("Bytte ljud på CH{:02} till \"{name}\"", ch + 1))
+    }
+
+    pub fn xrns_remove_channel_sample(&mut self, ch: usize) {
+        if ch < self.xrns_channel_custom.len() {
+            self.xrns_channel_custom[ch] = None;
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::RemoveChannelSample { ch });
         }
     }
 }

@@ -59,6 +59,31 @@ pub struct XrnsSong {
     pub num_tracks: usize,
     pub samples: Vec<Option<XrnsSample>>,
     pub timeline: Vec<XrnsLine>,
+    pub channel_muted: Vec<bool>,
+    pub channel_override_instr: Vec<Option<usize>>,
+}
+
+#[derive(Clone)]
+pub enum XrnsCommand {
+    SetCell {
+        timeline_idx: usize,
+        ch: usize,
+        note: Option<i32>,
+        instrument: Option<usize>,
+    },
+    ClearChannel {
+        ch: usize,
+    },
+    ToggleMute {
+        ch: usize,
+    },
+    SetChannelSample {
+        ch: usize,
+        sample: XrnsSample,
+    },
+    RemoveChannelSample {
+        ch: usize,
+    },
 }
 
 struct XrnsVoice {
@@ -163,6 +188,57 @@ impl XrnsPlayer {
         self.total_samples as f64 / self.sample_rate as f64
     }
 
+    pub fn apply_command(&mut self, cmd: XrnsCommand) {
+        match cmd {
+            XrnsCommand::SetCell {
+                timeline_idx,
+                ch,
+                note,
+                instrument,
+            } => {
+                if let Some(line) = self.song.timeline.get_mut(timeline_idx) {
+                    if let Some(cell) = line.cells.get_mut(ch) {
+                        cell.note = note;
+                        cell.instrument = instrument;
+                        cell.volume = if note.is_some() { Some(1.0) } else { None };
+                    }
+                }
+            }
+            XrnsCommand::ClearChannel { ch } => {
+                for line in &mut self.song.timeline {
+                    if let Some(cell) = line.cells.get_mut(ch) {
+                        *cell = XrnsCell::default();
+                    }
+                }
+                if let Some(v) = self.voices.get_mut(ch) {
+                    v.active = false;
+                }
+            }
+            XrnsCommand::ToggleMute { ch } => {
+                if let Some(m) = self.song.channel_muted.get_mut(ch) {
+                    *m = !*m;
+                    if *m {
+                        if let Some(v) = self.voices.get_mut(ch) {
+                            v.active = false;
+                        }
+                    }
+                }
+            }
+            XrnsCommand::SetChannelSample { ch, sample } => {
+                let new_idx = self.song.samples.len();
+                self.song.samples.push(Some(sample));
+                if ch < self.song.channel_override_instr.len() {
+                    self.song.channel_override_instr[ch] = Some(new_idx);
+                }
+            }
+            XrnsCommand::RemoveChannelSample { ch } => {
+                if ch < self.song.channel_override_instr.len() {
+                    self.song.channel_override_instr[ch] = None;
+                }
+            }
+        }
+    }
+
     fn trigger_current_line(&mut self) {
         let Some(line) = self.song.timeline.get(self.line_idx) else {
             return;
@@ -171,13 +247,23 @@ impl XrnsPlayer {
             if ch >= self.voices.len() {
                 break;
             }
+            if self.song.channel_muted.get(ch).copied().unwrap_or(false) {
+                continue;
+            }
             let voice = &mut self.voices[ch];
             if let Some(note) = cell.note {
                 if note < 0 {
                     // OFF
                     voice.releasing = true;
                 } else {
-                    let instr_idx = cell.instrument.unwrap_or(voice.instr);
+                    let override_inst = self
+                        .song
+                        .channel_override_instr
+                        .get(ch)
+                        .and_then(|o| *o);
+                    let instr_idx = override_inst
+                        .or(cell.instrument)
+                        .unwrap_or(voice.instr);
                     if let Some(Some(smp)) = self.song.samples.get(instr_idx) {
                         let ratio = 2.0_f64.powf((note as f64 - smp.base_note as f64) / 12.0);
                         voice.active = true;
@@ -547,6 +633,8 @@ pub fn load_xrns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
         num_tracks,
         samples,
         timeline,
+        channel_muted: vec![false; num_tracks],
+        channel_override_instr: vec![None; num_tracks],
     };
 
     let info = TrackerInfo {
@@ -743,6 +831,50 @@ pub fn export_xrns(path: &Path, params: &RackParams) -> Result<String, String> {
 }
 
 // === Helper functions ===
+
+pub fn load_custom_xrns_sample(path: &Path) -> Result<(String, XrnsSample), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Kunde inte läsa ljudfil: {e}"))?;
+    let lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (data, channels, sample_rate) = if lower == "flac" {
+        decode_flac(&bytes)?
+    } else if lower == "wav" {
+        decode_wav(&bytes)?
+    } else {
+        return Err("Stöder .wav och .flac ljudfiler".to_string());
+    };
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Sample")
+        .to_string();
+    Ok((
+        name,
+        XrnsSample {
+            data,
+            channels,
+            sample_rate,
+            base_note: 48.0, // C-4
+            volume: 1.0,
+            loop_start: None,
+            loop_end: None,
+        },
+    ))
+}
+
+pub fn format_xrns_note_str(midi: i32) -> String {
+    let clamped = midi.clamp(0, 119);
+    let semi = (clamped % 12) as usize;
+    let oct = clamped / 12;
+    format!("{}{oct}", NOTE_NAMES_XRNS[semi])
+}
+
+pub fn parse_xrns_note_public(s: &str) -> Option<i32> {
+    parse_xrns_note(s)
+}
 
 fn find_child_text<'a>(
     root: roxmltree::Node<'a, 'a>,
