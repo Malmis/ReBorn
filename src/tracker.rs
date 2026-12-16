@@ -255,7 +255,7 @@ impl TrackerController {
                         buf.extend(chunk);
                     }
                 } else {
-                    thread::sleep(Duration::from_millis(4));
+                    thread::sleep(Duration::from_millis(2));
                 }
             }
         });
@@ -319,7 +319,7 @@ impl TrackerController {
 
         let handle = thread::spawn(move || {
             let mut player = crate::xrns::XrnsPlayer::new(song, sample_rate as f32);
-            let target_buf_frames = 2048usize;
+            let target_buf_frames = 4096usize;
 
             while !stop_clone.load(Ordering::Relaxed) {
                 if let Ok(mut cmds) = shared_clone.xrns_commands.try_lock() {
@@ -376,7 +376,7 @@ impl TrackerController {
                         buf.extend(chunk);
                     }
                 } else {
-                    thread::sleep(Duration::from_millis(4));
+                    thread::sleep(Duration::from_millis(2));
                 }
             }
         });
@@ -656,10 +656,21 @@ impl TrackerController {
             .map_err(|e| format!("Kunde inte konvertera modul: {e:?}"))?;
 
         let num_ch = module.get_num_channels().clamp(1, 16);
-        let bpm = (module.default_bpm as f32).clamp(40.0, 260.0);
-        let lpb = 4usize;
+        let first_entry = module.timeline_map.entries.iter().find(|e| e.song == 0);
+        let init_bpm = first_entry
+            .map(|e| e.bpm_at_row as f32)
+            .filter(|&b| b >= 30.0)
+            .unwrap_or(module.default_bpm as f32)
+            .clamp(40.0, 260.0);
+        let init_speed = first_entry
+            .map(|e| e.speed_at_row as usize)
+            .filter(|&s| s > 0)
+            .unwrap_or(module.default_tempo.max(1));
+        // Classic tracker timing: 24 ticks per beat -> LPB = 24 / speed (e.g. speed 6 -> 4 LPB, speed 3 -> 8 LPB)
+        let bpm = init_bpm;
+        let lpb = (24 / init_speed.max(1)).clamp(1, 16);
 
-        // Extract PCM samples from each xmrs Instrument
+        // Extract PCM samples + relative_pitch + loop points from each xmrs Instrument
         let mut samples: Vec<Option<crate::xrns::XrnsSample>> = Vec::with_capacity(module.instrument.len());
         for inst in &module.instrument {
             let mut extracted = None;
@@ -677,14 +688,21 @@ impl TrackerController {
                         _ => (Vec::new(), 1usize),
                     };
                     if !data.is_empty() {
+                        let has_loop = !matches!(smp.loop_flag, LoopType::No) && smp.loop_length > 1;
+                        let loop_start = if has_loop { Some(smp.loop_start as usize) } else { None };
+                        let loop_end = if has_loop {
+                            Some((smp.loop_start as usize + smp.loop_length as usize).min(data.len()))
+                        } else {
+                            None
+                        };
                         extracted = Some(crate::xrns::XrnsSample {
                             data,
                             channels: ch,
                             sample_rate: 8363.0,
-                            base_note: 48.0,
+                            base_note: 48.0 - smp.relative_pitch as f32,
                             volume: 1.0,
-                            loop_start: None,
-                            loop_end: None,
+                            loop_start,
+                            loop_end,
                         });
                     }
                 }

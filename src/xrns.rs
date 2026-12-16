@@ -103,6 +103,7 @@ struct XrnsVoice {
     step: f64,
     vol: f32,
     env: f32,
+    attack_env: f32,
 }
 
 impl XrnsVoice {
@@ -115,6 +116,7 @@ impl XrnsVoice {
             step: 1.0,
             vol: 1.0,
             env: 1.0,
+            attack_env: 0.0,
         }
     }
 }
@@ -334,6 +336,7 @@ impl XrnsPlayer {
                         voice.step = ratio * (smp.sample_rate as f64 / self.sample_rate as f64);
                         voice.vol = cell.volume.unwrap_or(1.0) * smp.volume;
                         voice.env = 1.0;
+                        voice.attack_env = 0.0;
                     }
                 }
             } else if let Some(vol) = cell.volume {
@@ -366,6 +369,7 @@ impl XrnsPlayer {
         let mut mix_l = 0.0_f32;
         let mut mix_r = 0.0_f32;
         let release_coeff = (-1.0 / (0.025 * self.sample_rate)).exp();
+        let attack_step = 1.0 / (0.002 * self.sample_rate).max(1.0);
 
         for voice in &mut self.voices {
             if !voice.active {
@@ -381,22 +385,21 @@ impl XrnsPlayer {
                 continue;
             }
 
-            let idx = voice.pos as usize;
-            if idx >= frames - 1 {
-                if let (Some(ls), Some(le)) = (smp.loop_start, smp.loop_end) {
-                    if le > ls && le <= frames {
-                        voice.pos = ls as f64 + (voice.pos - le as f64).max(0.0);
-                    } else {
-                        voice.active = false;
-                        continue;
-                    }
-                } else {
-                    voice.active = false;
-                    continue;
+            if let (Some(ls), Some(le)) = (smp.loop_start, smp.loop_end) {
+                let le_clamped = le.min(frames);
+                if le_clamped > ls + 1 && voice.pos >= (le_clamped - 1) as f64 {
+                    let loop_len = (le_clamped - ls) as f64;
+                    voice.pos = ls as f64 + ((voice.pos - ls as f64) % loop_len);
                 }
             }
 
-            let i0 = (voice.pos as usize).min(frames - 2);
+            let idx = voice.pos as usize;
+            if idx >= frames - 1 {
+                voice.active = false;
+                continue;
+            }
+
+            let i0 = idx.min(frames - 2);
             let frac = (voice.pos - i0 as f64) as f32;
             let (l, r) = if smp.channels >= 2 {
                 let l0 = smp.data[i0 * 2];
@@ -411,6 +414,9 @@ impl XrnsPlayer {
                 (s, s)
             };
 
+            if voice.attack_env < 1.0 {
+                voice.attack_env = (voice.attack_env + attack_step).min(1.0);
+            }
             if voice.releasing {
                 voice.env *= release_coeff;
                 if voice.env < 0.002 {
@@ -418,7 +424,7 @@ impl XrnsPlayer {
                 }
             }
 
-            let g = voice.vol * voice.env * 0.45;
+            let g = voice.vol * voice.env * voice.attack_env * 0.48;
             mix_l += l * g;
             mix_r += r * g;
             voice.pos += voice.step;

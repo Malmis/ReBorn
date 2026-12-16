@@ -799,9 +799,9 @@ impl RebornApp {
         });
     }
 
-    /// Live-scrolling ProTracker / FastTracker 2 module player view for .xm, .mod, .s3m, .it, .sid, .dw
+    /// Live-scrolling ProTracker / FastTracker 2 / Renoise module player & editor (ZERO per-frame cloning!)
     fn draw_module_tracker_player(&mut self, ui: &mut Ui) {
-        let Some(info) = self.tracker.info.clone() else {
+        if self.tracker.info.is_none() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -856,6 +856,21 @@ impl RebornApp {
                 });
             });
             return;
+        }
+
+        // Read lightweight header metadata without cloning the thousands of pattern rows!
+        let (title, format, num_channels, num_instruments, duration_secs, total_rows, vis_ch) = {
+            let info = self.tracker.info.as_ref().unwrap();
+            let vc = info.rows.first().map(|r| r.cells.len()).unwrap_or(info.num_channels);
+            (
+                info.title.clone(),
+                info.format.clone(),
+                info.num_channels,
+                info.num_instruments,
+                info.duration_secs,
+                info.rows.len(),
+                vc,
+            )
         };
 
         // Spacebar toggles Play/Stop for the loaded tracker module
@@ -874,7 +889,7 @@ impl RebornApp {
         // Module info & live LED telemetry
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new(format!("{} [{}]", info.title, info.format))
+                RichText::new(format!("{title} [{format}]"))
                     .strong()
                     .size(14.0)
                     .color(Color32::from_rgb(255, 215, 90)),
@@ -891,10 +906,10 @@ impl RebornApp {
             ui.separator();
             let pm = (pos_s / 60.0) as u32;
             let ps = (pos_s % 60.0) as u32;
-            let dm = (info.duration_secs / 60.0) as u32;
-            let ds = (info.duration_secs % 60.0) as u32;
+            let dm = (duration_secs / 60.0) as u32;
+            let ds = (duration_secs % 60.0) as u32;
             ui.label(
-                RichText::new(format!("{pm:02}:{ps:02} / {dm:02}:{ds:02}  ({} ch, {} inst)", info.num_channels, info.num_instruments))
+                RichText::new(format!("{pm:02}:{ps:02} / {dm:02}:{ds:02}  ({num_channels} ch, {num_instruments} inst)"))
                     .monospace()
                     .size(11.5)
                     .color(Color32::from_rgb(175, 215, 235)),
@@ -903,13 +918,12 @@ impl RebornApp {
 
         ui.add_space(6.0);
 
-        if info.rows.is_empty() {
+        if total_rows == 0 {
             ui.label("Modulen har inga synliga pattern-rader.");
             return;
         }
 
         let is_xrns = self.tracker.is_xrns();
-        let vis_ch = info.rows[0].cells.len();
 
         // Renoise (.xrns) interactive channel sound bar: change/add/remove sounds per channel!
         let mut xrns_load_ch: Option<usize> = None;
@@ -990,7 +1004,7 @@ impl RebornApp {
                 ui.add(egui::DragValue::new(&mut self.xrns_base_oct).range(1..=7));
 
                 ui.label(RichText::new("INST:").size(9.5).color(Color32::LIGHT_GRAY));
-                let max_inst = info.num_instruments.saturating_sub(1);
+                let max_inst = num_instruments.saturating_sub(1);
                 if self.xrns_selected_inst > max_inst {
                     self.xrns_selected_inst = 0;
                 }
@@ -1076,89 +1090,14 @@ impl RebornApp {
 
             // Handle full Renoise QWERTY keyboard editing
             if self.xrns_edit_mode {
-                let total_rows = info.rows.len();
                 self.handle_xrns_keyboard_input(ui.ctx(), total_rows, vis_ch);
             }
 
             ui.add_space(4.0);
-            egui::ScrollArea::horizontal()
-                .id_salt("xrns_ch_sound_bar")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for ch in 0..vis_ch {
-                            let muted = self.tracker.xrns_channel_muted.get(ch).copied().unwrap_or(false);
-                            let custom_name = self.tracker.xrns_channel_custom.get(ch).and_then(|o| o.as_deref());
-                            Frame::none()
-                                .fill(Color32::from_rgb(26, 32, 42))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(58, 72, 90)))
-                                .rounding(Rounding::same(3.0))
-                                .inner_margin(Margin::symmetric(5.0, 3.0))
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!("CH{:02}", ch + 1))
-                                                    .monospace()
-                                                    .strong()
-                                                    .size(10.5)
-                                                    .color(if muted {
-                                                        Color32::from_rgb(130, 130, 140)
-                                                    } else {
-                                                        Color32::from_rgb(255, 215, 95)
-                                                    }),
-                                            );
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(RichText::new("M").size(9.5).color(Color32::WHITE))
-                                                        .fill(if muted { HEADER_RED } else { Color32::from_rgb(52, 58, 68) })
-                                                        .small(),
-                                                )
-                                                .on_hover_text("Mute/Unmute kanal")
-                                                .clicked()
-                                            {
-                                                xrns_mute_ch = Some(ch);
-                                            }
-                                            if ui
-                                                .small_button("Rensa")
-                                                .on_hover_text("Ta bort alla noter på denna kanal")
-                                                .clicked()
-                                            {
-                                                xrns_clear_ch = Some(ch);
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .small_button("+ Ljud")
-                                                .on_hover_text("Byt/lägg till eget .wav/.flac-ljud på denna kanal")
-                                                .clicked()
-                                            {
-                                                xrns_load_ch = Some(ch);
-                                            }
-                                            if let Some(cname) = custom_name {
-                                                ui.label(
-                                                    RichText::new(cname)
-                                                        .size(9.0)
-                                                        .color(Color32::from_rgb(90, 230, 250)),
-                                                );
-                                                if ui
-                                                    .small_button("X")
-                                                    .on_hover_text("Ta bort eget ljud (återgå till original)")
-                                                    .clicked()
-                                                {
-                                                    xrns_remove_smp_ch = Some(ch);
-                                                }
-                                            }
-                                        });
-                                    });
-                                });
-                        }
-                    });
-                });
-            ui.add_space(4.0);
         }
 
-        // Centered scrolling window of 29 rows: follows live playback when playing, or edit cursor when paused!
-        let total = info.rows.len();
+        // Unified horizontal scroll area: channel sound controls sit directly above each channel column!
+        let total = total_rows;
         let mod_playing = self.tracker.shared.playing.load(Ordering::Relaxed);
         let focus_row = if is_xrns && !mod_playing {
             self.xrns_cursor_row.min(total - 1)
@@ -1174,24 +1113,101 @@ impl RebornApp {
         let mut cell_add_step: Option<(usize, usize)> = None;
         let mut cell_delete: Option<(usize, usize)> = None;
 
-        egui::ScrollArea::horizontal().id_salt("mod_tracker_hscroll").show(ui, |ui| {
+        if let Some(info_ref) = self.tracker.info.as_ref() {
+        let actual_end = end.min(info_ref.rows.len());
+        egui::ScrollArea::horizontal()
+            .id_salt("mod_tracker_hscroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .show(ui, |ui| {
             egui::Grid::new("mod_tracker_rows")
-                .spacing([8.0, 2.0])
+                .spacing([5.0, 2.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new("POS  ROW").monospace().strong().size(11.0).color(Color32::from_rgb(130, 185, 220)));
                     for ch in 0..vis_ch {
-                        ui.label(
-                            RichText::new(format!("  CH{:02}  ", ch + 1))
-                                .monospace()
-                                .strong()
-                                .size(11.0)
-                                .color(Color32::from_rgb(130, 185, 220)),
-                        );
+                        if is_xrns {
+                            let muted = self.tracker.xrns_channel_muted.get(ch).copied().unwrap_or(false);
+                            let custom_name = self.tracker.xrns_channel_custom.get(ch).and_then(|o| o.as_deref());
+                            Frame::none()
+                                .fill(Color32::from_rgb(24, 30, 40))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 66, 84)))
+                                .rounding(Rounding::same(2.0))
+                                .inner_margin(Margin::symmetric(3.0, 2.0))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            ui.label(
+                                                RichText::new(format!("CH{:02}", ch + 1))
+                                                    .monospace()
+                                                    .strong()
+                                                    .size(10.0)
+                                                    .color(if muted {
+                                                        Color32::from_rgb(120, 125, 135)
+                                                    } else {
+                                                        Color32::from_rgb(255, 215, 95)
+                                                    }),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(RichText::new("M").size(8.5).color(Color32::WHITE))
+                                                        .fill(if muted { HEADER_RED } else { Color32::from_rgb(52, 58, 68) })
+                                                        .small(),
+                                                )
+                                                .on_hover_text("Mute/Unmute kanal")
+                                                .clicked()
+                                            {
+                                                xrns_mute_ch = Some(ch);
+                                            }
+                                            if ui
+                                                .small_button("C")
+                                                .on_hover_text("Rensa alla noter på denna kanal")
+                                                .clicked()
+                                            {
+                                                xrns_clear_ch = Some(ch);
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            if ui
+                                                .small_button("+Ljud")
+                                                .on_hover_text("Byt/lägg till .wav/.flac-ljud på denna kanal")
+                                                .clicked()
+                                            {
+                                                xrns_load_ch = Some(ch);
+                                            }
+                                            if let Some(cname) = custom_name {
+                                                let short: String = cname.chars().take(6).collect();
+                                                ui.label(
+                                                    RichText::new(short)
+                                                        .size(8.5)
+                                                        .color(Color32::from_rgb(90, 230, 250)),
+                                                );
+                                                if ui
+                                                    .small_button("X")
+                                                    .on_hover_text("Ta bort eget ljud (återgå till original)")
+                                                    .clicked()
+                                                {
+                                                    xrns_remove_smp_ch = Some(ch);
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                        } else {
+                            ui.label(
+                                RichText::new(format!("  CH{:02}  ", ch + 1))
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(130, 185, 220)),
+                            );
+                        }
                     }
                     ui.end_row();
 
-                    for idx in start..end {
-                        let r = &info.rows[idx];
+                    for idx in start..actual_end {
+                        let r = &info_ref.rows[idx];
                         let is_cur = idx == center;
                         let bg = if is_cur {
                             Color32::from_rgb(38, 86, 138)
@@ -1269,6 +1285,7 @@ impl RebornApp {
                     }
                 });
         });
+        }
 
         if let Some(target) = seek_target {
             self.tracker.seek_to_timeline_row(target);
