@@ -48,6 +48,7 @@ pub struct SharedTracker {
     pub sid_subsong_req: Mutex<Option<usize>>,
     pub sid_current_subsong: AtomicUsize,
     pub sid_voices: Mutex<[crate::sid_player::SidVoiceView; 3]>,
+    pub xrns_channel_waves: Mutex<[[f32; 64]; 16]>,
 }
 
 impl SharedTracker {
@@ -71,6 +72,7 @@ impl SharedTracker {
                 crate::sid_player::SidVoiceView::default(),
                 crate::sid_player::SidVoiceView::default(),
             ]),
+            xrns_channel_waves: Mutex::new([[0.0; 64]; 16]),
         })
     }
 
@@ -538,6 +540,9 @@ impl TrackerController {
                         (player.position_seconds() * 1000.0) as usize,
                         Ordering::Relaxed,
                     );
+                    if let Ok(mut wlock) = shared_clone.xrns_channel_waves.try_lock() {
+                        *wlock = player.channel_waves;
+                    }
 
                     if let Ok(mut buf) = shared_clone.buffer.lock() {
                         buf.extend(chunk);
@@ -709,6 +714,68 @@ impl TrackerController {
         if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
             cmds.push(crate::xrns::XrnsCommand::RemoveChannelSample { ch });
         }
+    }
+
+    /// Build a `ChannelSample` for auditioning an existing XRNS instrument without modifying the song.
+    pub fn xrns_get_instrument_preview(
+        &self,
+        inst_idx: usize,
+    ) -> Option<crate::dsp::sampler::ChannelSample> {
+        let song = self.xrns_song.as_ref()?;
+        let smp = song.samples.get(inst_idx)?.as_ref()?;
+        let ch = smp.channels.max(1);
+        let frames = smp.data.len() / ch;
+        if frames < 2 {
+            return None;
+        }
+        let mut mono = Vec::with_capacity(frames);
+        if ch >= 2 {
+            for i in 0..frames {
+                mono.push((smp.data[i * 2] + smp.data[i * 2 + 1]) * 0.5);
+            }
+        } else {
+            mono.extend_from_slice(&smp.data);
+        }
+        Some(crate::dsp::sampler::ChannelSample {
+            name: format!("INST 0x{inst_idx:X}"),
+            data: Arc::new(mono),
+            sample_rate: smp.sample_rate,
+            loop_start: smp.loop_start,
+            loop_end: smp.loop_end,
+        })
+    }
+
+    /// Audition the existing sound currently used by tracker channel `ch` (custom override or song instrument).
+    pub fn xrns_get_channel_preview(
+        &self,
+        ch: usize,
+    ) -> Option<crate::dsp::sampler::ChannelSample> {
+        let song = self.xrns_song.as_ref()?;
+        if let Some(Some(ov)) = song.channel_override_instr.get(ch) {
+            if let Some(s) = self.xrns_get_instrument_preview(*ov) {
+                return Some(s);
+            }
+        }
+        // Find first instrument referenced on this channel in the song
+        for line in &song.timeline {
+            if let Some(cell) = line.cells.get(ch) {
+                if let Some(inst) = cell.instrument {
+                    if let Some(s) = self.xrns_get_instrument_preview(inst) {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        // Fallback: first available sample (prefer ch index)
+        if let Some(s) = self.xrns_get_instrument_preview(ch) {
+            return Some(s);
+        }
+        for i in 0..song.samples.len() {
+            if let Some(s) = self.xrns_get_instrument_preview(i) {
+                return Some(s);
+            }
+        }
+        None
     }
 
     pub fn xrns_set_channel_target(&mut self, ch: usize, target: crate::xrns::ChannelTarget) {

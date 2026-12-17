@@ -90,6 +90,7 @@ pub struct RebornApp {
     browser_filter: String,
     browser_preview_sample: Option<crate::dsp::sampler::ChannelSample>,
     visualizer: crate::visualizer::VisualizerState,
+    tracker_scope_mode: crate::visualizer::MiniScopeMode,
 }
 
 impl RebornApp {
@@ -138,6 +139,7 @@ impl RebornApp {
             browser_filter: String::new(),
             browser_preview_sample: None,
             visualizer: crate::visualizer::VisualizerState::default(),
+            tracker_scope_mode: crate::visualizer::MiniScopeMode::Wave,
         }
     }
 
@@ -1885,11 +1887,15 @@ impl RebornApp {
                     }
 
                     ui.separator();
+                    if ui
+                        .add(egui::Button::new(RichText::new("Provlyssna").strong().size(9.5).color(ACC_GREEN)).small())
+                        .on_hover_text("Provlyssna på nuvarande ljud utan att ändra något")
+                        .clicked()
+                    {
+                        preview_smp = true;
+                    }
                     if let Some(sname) = &custom_smp {
                         ui.label(RichText::new(format!("SMP: {sname}")).size(10.0).color(ACC_CYAN));
-                        if ui.small_button("Lyssna").on_hover_text("Provlyssna på laddat ljud").clicked() {
-                            preview_smp = true;
-                        }
                         if ui.small_button("X").clicked() {
                             clear_smp = true;
                         }
@@ -2105,11 +2111,15 @@ impl RebornApp {
                         acc_col,
                     );
                     ui.separator();
+                    if ui
+                        .add(egui::Button::new(RichText::new("Provlyssna").strong().size(9.5).color(ACC_GREEN)).small())
+                        .on_hover_text("Provlyssna på nuvarande trumljud (eller klicka BD/SD/LT/MT/HT/CP/CH/OH nedan)")
+                        .clicked()
+                    {
+                        preview_smp = true;
+                    }
                     if let Some(sname) = &custom_smp {
                         ui.label(RichText::new(format!("BD: {sname}")).size(10.0).color(ACC_CYAN));
-                        if ui.small_button("Lyssna").on_hover_text("Provlyssna på laddat ljud").clicked() {
-                            preview_smp = true;
-                        }
                         if ui.small_button("X").clicked() {
                             clear_smp = true;
                         }
@@ -2157,12 +2167,21 @@ impl RebornApp {
                 let pad_w = ((avail_w - label_w - 16.0 * 3.0) / 16.0).clamp(28.0, 56.0);
                 let pad_h = 24.0_f32;
 
+                let mut drum_audition_voice: Option<usize> = None;
                 for v in 0..NUM_DRUM_VOICES {
                     ui.horizontal(|ui| {
-                        ui.add_sized(
-                            Vec2::new(label_w, pad_h),
-                            egui::Label::new(RichText::new(DRUM_NAMES[v]).monospace().strong().size(10.0).color(TXT_MUTED)),
-                        );
+                        if ui
+                            .add_sized(
+                                Vec2::new(label_w, pad_h),
+                                egui::Button::new(RichText::new(DRUM_NAMES[v]).monospace().strong().size(10.0).color(acc_col))
+                                    .fill(BG_CARD_INNER)
+                                    .rounding(Rounding::same(3.0)),
+                            )
+                            .on_hover_text(format!("Klicka för att provlyssna på {}", DRUM_NAMES[v]))
+                            .clicked()
+                        {
+                            drum_audition_voice = Some(v);
+                        }
                         ui.spacing_mut().item_spacing.x = 3.0;
                         for s in 0..NUM_STEPS {
                             let on = pat.steps[v][s];
@@ -2214,14 +2233,15 @@ impl RebornApp {
                         }
                     }
                 });
+                if let Some(dv) = drum_audition_voice {
+                    self.shared.audition_unit(u, dv);
+                }
             }
             _ => {}
         }
 
         if preview_smp {
-            if let Some(smp) = self.shared.samples.get_channel_sample(u) {
-                self.shared.preview_sample(smp);
-            }
+            self.shared.audition_unit(u, 0);
         }
         if load_smp {
             self.handle_load_channel_sample(u);
@@ -2292,6 +2312,22 @@ impl RebornApp {
                     self.tracker_base_oct = o;
                 }
             }
+            ui.separator();
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("VIS: {}", self.tracker_scope_mode.label()))
+                            .strong()
+                            .size(9.5)
+                            .color(ACC_CYAN),
+                    )
+                    .fill(BTN_DARK),
+                )
+                .on_hover_text("Växla kanal-visualiserare mellan Vågform (WAVE) och Spektrum (SPEC)")
+                .clicked()
+            {
+                self.tracker_scope_mode = self.tracker_scope_mode.toggle();
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new("NOTES Z-M, Q-U  |  REST DEL  |  DRUMS 1-8  |  SPACE PLAY")
@@ -2308,25 +2344,64 @@ impl RebornApp {
 
         ui.add_space(8.0);
 
+        let ch_waves = self
+            .shared
+            .visuals
+            .try_lock()
+            .map(|v| v.channel_waves)
+            .unwrap_or([[0.0; 128]; 4]);
+
         // Color-coded 4-channel vertical tracker grid (matching Screenshot 1!)
         egui::Grid::new("terror_4ch_tracker")
             .spacing([14.0, 3.0])
             .show(ui, |ui| {
-                // Colored underline headers
+                // Colored underline headers + live per-channel mini scope/spectrum above each channel!
                 ui.label(RichText::new("  ").monospace().size(10.0));
                 ui.vertical(|ui| {
+                    crate::visualizer::draw_mini_channel_scope(
+                        ui,
+                        &ch_waves[0],
+                        136.0,
+                        28.0,
+                        ACC_303_A,
+                        self.tracker_scope_mode,
+                    );
                     ui.label(RichText::new(format!("303 A  {}", PATTERN_NAMES[unit_pats[0]])).strong().size(10.5).color(ACC_303_A));
                     ui.label(RichText::new("NOTE   U  D  A  S").monospace().size(9.0).color(TXT_MUTED));
                 });
                 ui.vertical(|ui| {
+                    crate::visualizer::draw_mini_channel_scope(
+                        ui,
+                        &ch_waves[1],
+                        136.0,
+                        28.0,
+                        ACC_303_B,
+                        self.tracker_scope_mode,
+                    );
                     ui.label(RichText::new(format!("303 B  {}", PATTERN_NAMES[unit_pats[1]])).strong().size(10.5).color(ACC_303_B));
                     ui.label(RichText::new("NOTE   U  D  A  S").monospace().size(9.0).color(TXT_MUTED));
                 });
                 ui.vertical(|ui| {
+                    crate::visualizer::draw_mini_channel_scope(
+                        ui,
+                        &ch_waves[2],
+                        160.0,
+                        28.0,
+                        ACC_808,
+                        self.tracker_scope_mode,
+                    );
                     ui.label(RichText::new(format!("808  {}", PATTERN_NAMES[unit_pats[2]])).strong().size(10.5).color(ACC_808));
                     ui.label(RichText::new("BD SD LT MT HT CP CH OH").monospace().size(9.0).color(TXT_MUTED));
                 });
                 ui.vertical(|ui| {
+                    crate::visualizer::draw_mini_channel_scope(
+                        ui,
+                        &ch_waves[3],
+                        160.0,
+                        28.0,
+                        ACC_909,
+                        self.tracker_scope_mode,
+                    );
                     ui.label(RichText::new(format!("909  {}", PATTERN_NAMES[unit_pats[3]])).strong().size(10.5).color(ACC_909));
                     ui.label(RichText::new("BD SD LT MT HT CP CH OH").monospace().size(9.0).color(TXT_MUTED));
                 });
@@ -2558,6 +2633,21 @@ impl RebornApp {
                 {
                     self.tracker.shared.set_volume(vol);
                 }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("VIS: {}", self.tracker_scope_mode.label()))
+                                .strong()
+                                .size(9.0)
+                                .color(ACC_CYAN),
+                        )
+                        .fill(BTN_DARK),
+                    )
+                    .on_hover_text("Växla kanal-visualiserare mellan Vågform (WAVE) och Spektrum (SPEC)")
+                    .clicked()
+                {
+                    self.tracker_scope_mode = self.tracker_scope_mode.toggle();
+                }
             }
         });
 
@@ -2738,6 +2828,7 @@ impl RebornApp {
         let is_xrns = self.tracker.is_xrns();
         let mut xrns_load_ch: Option<usize> = None;
         let mut xrns_browse_ch: Option<usize> = None;
+        let mut xrns_preview_ch: Option<usize> = None;
         let mut xrns_remove_smp_ch: Option<usize> = None;
         let mut xrns_clear_ch: Option<usize> = None;
         let mut xrns_mute_ch: Option<usize> = None;
@@ -2824,6 +2915,15 @@ impl RebornApp {
                     self.xrns_selected_inst = 0;
                 }
                 ui.add(egui::DragValue::new(&mut self.xrns_selected_inst).range(0..=max_inst).prefix("0x"));
+                if ui
+                    .add(egui::Button::new(RichText::new("Provlyssna").size(9.0).color(ACC_GREEN)).small())
+                    .on_hover_text("Provlyssna på valt instrument (INST) utan att ändra låten")
+                    .clicked()
+                {
+                    if let Some(smp) = self.tracker.xrns_get_instrument_preview(self.xrns_selected_inst) {
+                        self.shared.preview_sample(smp);
+                    }
+                }
 
                 if let Some(song) = &self.tracker.xrns_song {
                     let mut bpm = song.bpm;
@@ -2922,6 +3022,20 @@ impl RebornApp {
         let mut cell_add_step: Option<(usize, usize)> = None;
         let mut cell_delete: Option<(usize, usize)> = None;
 
+        let xrns_waves = self
+            .tracker
+            .shared
+            .xrns_channel_waves
+            .try_lock()
+            .map(|w| *w)
+            .unwrap_or([[0.0; 64]; 16]);
+        let rack_ch_waves = self
+            .shared
+            .visuals
+            .try_lock()
+            .map(|v| v.channel_waves)
+            .unwrap_or([[0.0; 128]; 4]);
+
         if let Some(info_ref) = self.tracker.info.as_ref() {
             let actual_end = end.min(info_ref.rows.len());
             egui::ScrollArea::horizontal()
@@ -2960,6 +3074,26 @@ impl RebornApp {
                                     .show(ui, |ui| {
                                         ui.vertical(|ui| {
                                             ui.spacing_mut().item_spacing.y = 1.0;
+                                            let scope_col = if target == crate::xrns::ChannelTarget::Sample {
+                                                ACC_CYAN
+                                            } else {
+                                                target_col
+                                            };
+                                            let scope_samples: &[f32] = if let Some(u) = target.unit_index() {
+                                                &rack_ch_waves[u]
+                                            } else if ch < 16 {
+                                                &xrns_waves[ch]
+                                            } else {
+                                                &[]
+                                            };
+                                            crate::visualizer::draw_mini_channel_scope(
+                                                ui,
+                                                scope_samples,
+                                                86.0,
+                                                22.0,
+                                                if muted { TXT_MUTED } else { scope_col },
+                                                self.tracker_scope_mode,
+                                            );
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 2.0;
                                                 ui.label(
@@ -2987,6 +3121,17 @@ impl RebornApp {
                                                 }
                                                 if ui.small_button("C").on_hover_text("Rensa kanal").clicked() {
                                                     xrns_clear_ch = Some(ch);
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(RichText::new(">").strong().size(8.5).color(ACC_GREEN))
+                                                            .fill(BTN_DARK)
+                                                            .small(),
+                                                    )
+                                                    .on_hover_text("Provlyssna på kanalens befintliga ljud")
+                                                    .clicked()
+                                                {
+                                                    xrns_preview_ch = Some(ch);
                                                 }
                                             });
                                             ui.horizontal(|ui| {
@@ -3144,6 +3289,19 @@ impl RebornApp {
         }
         if let Some(ch) = xrns_remove_smp_ch {
             self.tracker.xrns_remove_channel_sample(ch);
+        }
+        if let Some(ch) = xrns_preview_ch {
+            let tgt = self
+                .tracker
+                .xrns_channel_targets
+                .get(ch)
+                .copied()
+                .unwrap_or(crate::xrns::ChannelTarget::Sample);
+            if let Some(unit) = tgt.unit_index() {
+                self.shared.audition_unit(unit, 0);
+            } else if let Some(smp) = self.tracker.xrns_get_channel_preview(ch) {
+                self.shared.preview_sample(smp);
+            }
         }
         if let Some(ch) = xrns_browse_ch {
             self.open_sound_browser(SoundBrowserTarget::XrnsChannel(ch));

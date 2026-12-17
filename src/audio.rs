@@ -126,6 +126,12 @@ impl Default for AudioVisuals {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum AuditionReq {
+    Synth { unit: usize, note: f32 },
+    Drum { unit: usize, voice: usize },
+}
+
 pub struct SharedAudio {
     pub params: Mutex<RackParams>,
     pub current_step: AtomicUsize,
@@ -140,6 +146,7 @@ pub struct SharedAudio {
     pub midi_led: std::sync::atomic::AtomicBool,
     pub samples: Arc<SharedSamples>,
     pub preview_req: Mutex<Option<Option<ChannelSample>>>, // Some(Some(s)) = play, Some(None) = stop
+    pub audition_req: Mutex<Option<AuditionReq>>,
     pub visuals: Mutex<AudioVisuals>,
     pub peak_bits: AtomicU32,
     pub comp_gr_bits: AtomicU32,
@@ -167,6 +174,7 @@ impl SharedAudio {
             midi_led: std::sync::atomic::AtomicBool::new(false),
             samples: SharedSamples::new(),
             preview_req: Mutex::new(None),
+            audition_req: Mutex::new(None),
             visuals: Mutex::new(AudioVisuals::default()),
             peak_bits: AtomicU32::new(0.0_f32.to_bits()),
             comp_gr_bits: AtomicU32::new(0.0_f32.to_bits()),
@@ -206,6 +214,29 @@ impl SharedAudio {
             *req = Some(None);
         }
     }
+
+    /// Audition a built-in ReBorn synth (0=303A, 1=303B) or drum voice (2=808, 3=909, voice 0..8)
+    /// without replacing any sound or altering patterns.
+    pub fn audition_unit(&self, unit: usize, voice: usize) {
+        if unit <= 1 {
+            if let Some(smp) = self.samples.get_channel_sample(unit) {
+                self.preview_sample(smp);
+                return;
+            }
+            if let Ok(mut req) = self.audition_req.lock() {
+                *req = Some(AuditionReq::Synth { unit, note: 48.0 });
+            }
+        } else if unit <= 3 {
+            if voice == 0 {
+                if let Some(smp) = self.samples.get_channel_sample(unit) {
+                    self.preview_sample(smp);
+                }
+            }
+            if let Ok(mut req) = self.audition_req.lock() {
+                *req = Some(AuditionReq::Drum { unit, voice });
+            }
+        }
+    }
 }
 
 pub struct AudioEngine {
@@ -225,6 +256,7 @@ pub struct AudioEngine {
     preview_voice: SamplerVoice,
     preview_sample: Option<ChannelSample>,
     preview_remaining: usize,
+    audition_release_rem: [usize; 2],
     pub last_ch_out: [f32; 4],
 
     // Sequencer clock
@@ -258,6 +290,7 @@ impl AudioEngine {
             preview_voice: SamplerVoice::new(sample_rate),
             preview_sample: None,
             preview_remaining: 0,
+            audition_release_rem: [0, 0],
             last_ch_out: [0.0; 4],
             sample_counter: 0.0,
             step_idx: 0,
@@ -593,6 +626,18 @@ impl AudioEngine {
         }
 
         let ctrl = self.active_controls(params);
+        for u in 0..2 {
+            if self.audition_release_rem[u] > 0 {
+                self.audition_release_rem[u] -= 1;
+                if self.audition_release_rem[u] == 0 {
+                    if u == 0 {
+                        self.tb303_1.release();
+                    } else {
+                        self.tb303_2.release();
+                    }
+                }
+            }
+        }
         let out = self.render_dsp(&ctrl);
         shared
             .comp_gr_bits
@@ -780,6 +825,30 @@ pub fn start_audio_stream(
                         }
                     }
                 }
+                if let Ok(mut areq) = shared.audition_req.try_lock() {
+                    if let Some(req) = areq.take() {
+                        match req {
+                            AuditionReq::Synth { unit, note } => {
+                                let dur = (sample_rate * 0.35) as usize;
+                                if unit == 0 {
+                                    engine.tb303_1.trigger(note, false, false);
+                                    engine.audition_release_rem[0] = dur;
+                                } else if unit == 1 {
+                                    engine.tb303_2.trigger(note, false, false);
+                                    engine.audition_release_rem[1] = dur;
+                                }
+                            }
+                            AuditionReq::Drum { unit, voice } => {
+                                let v = voice.min(NUM_DRUM_VOICES - 1);
+                                if unit == 2 {
+                                    engine.tr808.trigger(v, false);
+                                } else if unit == 3 {
+                                    engine.tr909.trigger(v, false);
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Ok(mut notes) = shared.midi_notes.try_lock() {
                     for ev in notes.drain(..) {
                         engine.handle_midi_event(ev);
@@ -869,6 +938,30 @@ pub fn start_audio_stream(
                             None => {
                                 engine.preview_voice.release();
                                 engine.preview_remaining = 0;
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut areq) = shared.audition_req.try_lock() {
+                    if let Some(req) = areq.take() {
+                        match req {
+                            AuditionReq::Synth { unit, note } => {
+                                let dur = (sample_rate * 0.35) as usize;
+                                if unit == 0 {
+                                    engine.tb303_1.trigger(note, false, false);
+                                    engine.audition_release_rem[0] = dur;
+                                } else if unit == 1 {
+                                    engine.tb303_2.trigger(note, false, false);
+                                    engine.audition_release_rem[1] = dur;
+                                }
+                            }
+                            AuditionReq::Drum { unit, voice } => {
+                                let v = voice.min(NUM_DRUM_VOICES - 1);
+                                if unit == 2 {
+                                    engine.tr808.trigger(v, false);
+                                } else if unit == 3 {
+                                    engine.tr909.trigger(v, false);
+                                }
                             }
                         }
                     }

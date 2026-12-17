@@ -183,6 +183,8 @@ pub struct XrnsPlayer {
     total_samples: u64,
     started: bool,
     pending_triggers: [Option<ModuleTrigger>; 4],
+    pub channel_waves: [[f32; 64]; 16],
+    wave_pos: usize,
 }
 
 impl XrnsPlayer {
@@ -201,6 +203,8 @@ impl XrnsPlayer {
             total_samples: 0,
             started: false,
             pending_triggers: [None; 4],
+            channel_waves: [[0.0; 64]; 16],
+            wave_pos: 0,
         }
     }
 
@@ -465,7 +469,11 @@ impl XrnsPlayer {
         let release_coeff = (-1.0 / (0.025 * self.sample_rate)).exp();
         let attack_step = 1.0 / (0.002 * self.sample_rate).max(1.0);
 
-        for voice in &mut self.voices {
+        let wp = self.wave_pos;
+        for ch_w in &mut self.channel_waves {
+            ch_w[wp] = 0.0;
+        }
+        for (ch, voice) in self.voices.iter_mut().enumerate() {
             if !voice.active {
                 continue;
             }
@@ -519,10 +527,16 @@ impl XrnsPlayer {
             }
 
             let g = voice.vol * voice.env * voice.attack_env * 0.48;
-            mix_l += l * g;
-            mix_r += r * g;
+            let ch_l = l * g;
+            let ch_r = r * g;
+            if ch < 16 {
+                self.channel_waves[ch][wp] = ((ch_l + ch_r) * 0.9).clamp(-1.0, 1.0);
+            }
+            mix_l += ch_l;
+            mix_r += ch_r;
             voice.pos += voice.step;
         }
+        self.wave_pos = (wp + 1) % 64;
 
         (mix_l.tanh(), mix_r.tanh(), self.pending_triggers)
     }

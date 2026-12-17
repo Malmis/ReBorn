@@ -219,19 +219,19 @@ pub fn draw_oscilloscope(ui: &mut Ui, samples: &[f32], height: f32, color: Color
     }
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(5.0), Color32::from_rgb(10, 12, 17));
-    p.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0, Color32::from_rgb(32, 37, 48)));
+    p.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, Color32::from_rgb(32, 37, 48)));
 
     // Subtle grid lines
     let cy = rect.center().y;
     p.line_segment(
         [Pos2::new(rect.left() + 2.0, cy), Pos2::new(rect.right() - 2.0, cy)],
-        Stroke::new(0.8, Color32::from_rgb(28, 34, 46)),
+        Stroke::new(0.8_f32, Color32::from_rgb(28, 34, 46)),
     );
     for frac in [0.25_f32, 0.75] {
         let y = rect.top() + rect.height() * frac;
         p.line_segment(
             [Pos2::new(rect.left() + 2.0, y), Pos2::new(rect.right() - 2.0, y)],
-            Stroke::new(0.5, Color32::from_rgb(20, 24, 34)),
+            Stroke::new(0.5_f32, Color32::from_rgb(20, 24, 34)),
         );
     }
 
@@ -277,8 +277,8 @@ pub fn draw_oscilloscope(ui: &mut Ui, samples: &[f32], height: f32, color: Color
 
     // Glow pass + crisp foreground line
     let glow = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 60);
-    p.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, glow)));
-    p.add(egui::Shape::line(pts, Stroke::new(1.6, color)));
+    p.add(egui::Shape::line(pts.clone(), Stroke::new(4.0_f32, glow)));
+    p.add(egui::Shape::line(pts, Stroke::new(1.6_f32, color)));
 }
 
 /// Draw a 32-band live FFT spectrum analyzer with peak-hold bars.
@@ -290,7 +290,7 @@ pub fn draw_spectrum_analyzer(ui: &mut Ui, vis: &VisualizerState, height: f32, a
     }
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(5.0), Color32::from_rgb(10, 12, 17));
-    p.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0, Color32::from_rgb(32, 37, 48)));
+    p.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, Color32::from_rgb(32, 37, 48)));
 
     let pad_l = 8.0;
     let pad_r = 8.0;
@@ -314,7 +314,7 @@ pub fn draw_spectrum_analyzer(ui: &mut Ui, vis: &VisualizerState, height: f32, a
         let y = plot.top() + plot.height() * frac;
         p.line_segment(
             [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
-            Stroke::new(0.6, Color32::from_rgb(24, 29, 40)),
+            Stroke::new(0.6_f32, Color32::from_rgb(24, 29, 40)),
         );
     }
 
@@ -344,7 +344,7 @@ pub fn draw_spectrum_analyzer(ui: &mut Ui, vis: &VisualizerState, height: f32, a
             let py = plot.bottom() - ph;
             p.line_segment(
                 [Pos2::new(x0, py), Pos2::new(x0 + bar_w, py)],
-                Stroke::new(1.8, Color32::from_rgb(235, 240, 248)),
+                Stroke::new(1.8_f32, Color32::from_rgb(235, 240, 248)),
             );
         }
     }
@@ -371,7 +371,7 @@ pub fn draw_spectrogram(ui: &mut Ui, vis: &VisualizerState, height: f32) {
     }
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(5.0), Color32::from_rgb(10, 12, 17));
-    p.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0, Color32::from_rgb(32, 37, 48)));
+    p.rect_stroke(rect, Rounding::same(5.0), Stroke::new(1.0_f32, Color32::from_rgb(32, 37, 48)));
 
     p.text(
         Pos2::new(rect.left() + 8.0, rect.top() + 4.0),
@@ -425,12 +425,12 @@ pub fn draw_static_sample_waveform(
     }
     let p = ui.painter();
     p.rect_filled(rect, Rounding::same(4.0), Color32::from_rgb(10, 12, 17));
-    p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0, Color32::from_rgb(32, 37, 48)));
+    p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, Color32::from_rgb(32, 37, 48)));
 
     let cy = rect.center().y;
     p.line_segment(
         [Pos2::new(rect.left() + 2.0, cy), Pos2::new(rect.right() - 2.0, cy)],
-        Stroke::new(0.6, Color32::from_rgb(28, 34, 46)),
+        Stroke::new(0.6_f32, Color32::from_rgb(28, 34, 46)),
     );
 
     if data.is_empty() {
@@ -470,7 +470,7 @@ pub fn draw_static_sample_waveform(
         let x = rect.left() + (c as f32 / cols as f32) * rect.width();
         let y_top = cy - mx.clamp(-1.0, 1.0) * amp;
         let y_bot = cy - mn.clamp(-1.0, 1.0) * amp;
-        p.line_segment([Pos2::new(x, y_top), Pos2::new(x, y_bot)], Stroke::new(1.2, color));
+        p.line_segment([Pos2::new(x, y_top), Pos2::new(x, y_bot)], Stroke::new(1.2_f32, color));
     }
 
     if !label.is_empty() {
@@ -481,5 +481,107 @@ pub fn draw_static_sample_waveform(
             FontId::proportional(8.5),
             Color32::from_rgb(160, 175, 198),
         );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MiniScopeMode {
+    Wave,
+    Spec,
+}
+
+impl MiniScopeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            MiniScopeMode::Wave => "WAVE",
+            MiniScopeMode::Spec => "SPEC",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            MiniScopeMode::Wave => MiniScopeMode::Spec,
+            MiniScopeMode::Spec => MiniScopeMode::Wave,
+        }
+    }
+}
+
+/// Compact live oscilloscope or 12-band mini spectrum bar designed to sit directly above
+/// each tracker channel header (`303 A`, `303 B`, `808`, `909`, or `CH01..CH16`).
+pub fn draw_mini_channel_scope(
+    ui: &mut Ui,
+    samples: &[f32],
+    width: f32,
+    height: f32,
+    color: Color32,
+    mode: MiniScopeMode,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, Rounding::same(3.0), Color32::from_rgb(9, 11, 16));
+    p.rect_stroke(
+        rect,
+        Rounding::same(3.0),
+        Stroke::new(0.8_f32, Color32::from_rgb(30, 36, 48)),
+    );
+
+    if samples.len() < 4 {
+        return;
+    }
+
+    match mode {
+        MiniScopeMode::Wave => {
+            let cy = rect.center().y;
+            p.line_segment(
+                [Pos2::new(rect.left() + 1.0, cy), Pos2::new(rect.right() - 1.0, cy)],
+                Stroke::new(0.5_f32, Color32::from_rgb(24, 30, 42)),
+            );
+            let n = samples.len();
+            let span_x = (rect.width() - 4.0).max(1.0);
+            let amp = (rect.height() * 0.44).max(2.0);
+            let mut pts = Vec::with_capacity(n);
+            for (i, &s) in samples.iter().enumerate() {
+                let x = rect.left() + 2.0 + (i as f32 / (n - 1) as f32) * span_x;
+                let y = cy - s.clamp(-1.0, 1.0) * amp;
+                pts.push(Pos2::new(x, y));
+            }
+            let glow = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 55);
+            p.add(egui::Shape::line(pts.clone(), Stroke::new(2.8_f32, glow)));
+            p.add(egui::Shape::line(pts, Stroke::new(1.2_f32, color)));
+        }
+        MiniScopeMode::Spec => {
+            let bands = compute_fft_bands(samples);
+            let num_bars = 12usize;
+            let inner_w = (rect.width() - 4.0).max(4.0);
+            let inner_h = (rect.height() - 4.0).max(4.0);
+            let step = inner_w / num_bars as f32;
+            let bw = (step - 1.5).max(1.5);
+            for b in 0..num_bars {
+                // Average ~2-3 FFT bands per mini bar
+                let i0 = (b * NUM_BANDS) / num_bars;
+                let i1 = (((b + 1) * NUM_BANDS) / num_bars).max(i0 + 1).min(NUM_BANDS);
+                let mut peak = 0.0_f32;
+                for &v in &bands[i0..i1] {
+                    if v > peak {
+                        peak = v;
+                    }
+                }
+                let bh = peak * inner_h;
+                if bh > 1.0 {
+                    let x0 = rect.left() + 2.0 + b as f32 * step;
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(x0, rect.bottom() - 2.0 - bh),
+                            Pos2::new(x0 + bw, rect.bottom() - 2.0),
+                        ),
+                        Rounding::same(1.0),
+                        color,
+                    );
+                }
+            }
+        }
     }
 }
