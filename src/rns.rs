@@ -72,7 +72,7 @@ fn build_vsti_fallback_sample(variant: usize) -> XrnsSample {
         channels: 1,
         sample_rate: sr,
         base_note: 48.0, // C-4
-        volume: 1.45,
+        volume: 0.24,
         loop_start: None,
         loop_end: None,
     }
@@ -340,12 +340,31 @@ pub fn load_rns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
                             } else {
                                 planar
                             };
-                            // Gently normalize quiet samples so .rns plays at full punchy volume
-                            let peak = pcm.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
-                            if peak > 0.005 && peak < 0.75 {
-                                let boost = (0.88 / peak).min(4.0);
-                                for x in &mut pcm {
-                                    *x *= boost;
+                            // Active-RMS loudness leveling + soft limiter:
+                            // Classic Renoise 1.x songs often rely on per-track Compressor/Limiter DSPs
+                            // to pump quiet kicks/basses (e.g. rms 0.01-0.03) up to match 0 dB hi-hats (rms 0.19).
+                            let full_peak = pcm.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+                            if full_peak > 0.001 {
+                                let thresh = full_peak * 0.05;
+                                let mut sum_sq = 0.0_f64;
+                                let mut active_cnt = 0usize;
+                                for &x in &pcm {
+                                    if x.abs() >= thresh {
+                                        sum_sq += (x as f64) * (x as f64);
+                                        active_cnt += 1;
+                                    }
+                                }
+                                let active_rms = if active_cnt > 0 {
+                                    (sum_sq / active_cnt as f64).sqrt() as f32
+                                } else {
+                                    full_peak * 0.5
+                                };
+                                if active_rms > 0.0005 {
+                                    let target_rms = 0.34_f32;
+                                    let gain = (target_rms / active_rms).clamp(0.55, 16.0);
+                                    for x in &mut pcm {
+                                        *x = (*x * gain).tanh() * 0.95;
+                                    }
                                 }
                             }
                             first_sample = Some(XrnsSample {
@@ -353,7 +372,7 @@ pub fn load_rns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
                                 channels,
                                 sample_rate: song_sr,
                                 base_note: if base_note > 0.0 { base_note } else { 48.0 },
-                                volume: (vol * 1.85).clamp(0.5, 2.2),
+                                volume: vol.clamp(0.1, 1.0),
                                 loop_start: None,
                                 loop_end: None,
                             });
@@ -399,7 +418,48 @@ pub fn load_rns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
         samples.push(Some(build_vsti_fallback_sample(0)));
     }
 
-    // 6. Build timeline from sequence order
+    // 6. Parse TrackDsp V02 (`TrackVolPan\0`) for real per-track mixer Volume, Pan & Mute
+    let mut channel_muted = vec![false; vis_tracks];
+    let mut channel_volume = vec![1.0_f32; vis_tracks];
+    let mut channel_pan = vec![0.0_f32; vis_tracks];
+    if let Some((_, dsp_data)) = chunks.iter().find(|(k, _)| k.starts_with("TrackDsp")) {
+        let marker = b"TrackVolPan\0";
+        let mut scan = 0usize;
+        let mut t_idx = 0usize;
+        while t_idx < vis_tracks {
+            let Some(pos) = find_bytes(dsp_data, marker, scan) else {
+                break;
+            };
+            let val_off = pos + marker.len() + 4; // skip u32 chunk length
+            if val_off + 8 <= dsp_data.len() {
+                let pan_01 = f32::from_le_bytes([
+                    dsp_data[val_off],
+                    dsp_data[val_off + 1],
+                    dsp_data[val_off + 2],
+                    dsp_data[val_off + 3],
+                ]);
+                let vol_f = f32::from_le_bytes([
+                    dsp_data[val_off + 4],
+                    dsp_data[val_off + 5],
+                    dsp_data[val_off + 6],
+                    dsp_data[val_off + 7],
+                ]);
+                if pan_01.is_finite() {
+                    channel_pan[t_idx] = ((pan_01 - 0.5) * 2.0).clamp(-1.0, 1.0);
+                }
+                if vol_f.is_finite() {
+                    channel_volume[t_idx] = vol_f.clamp(0.0, 2.0);
+                }
+                if val_off + 36 < dsp_data.len() {
+                    channel_muted[t_idx] = dsp_data[val_off + 36] != 0;
+                }
+            }
+            scan = pos + marker.len();
+            t_idx += 1;
+        }
+    }
+
+    // 7. Build timeline from sequence order
     let mut timeline = Vec::new();
     let mut view_rows = Vec::new();
     for (ord_idx, &pat_idx) in order_list.iter().enumerate() {
@@ -433,10 +493,10 @@ pub fn load_rns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
         num_tracks: vis_tracks,
         samples,
         timeline,
-        channel_muted: vec![false; vis_tracks],
+        channel_muted,
         channel_solo: vec![false; vis_tracks],
-        channel_volume: vec![1.0; vis_tracks],
-        channel_pan: vec![0.0; vis_tracks],
+        channel_volume,
+        channel_pan,
         channel_override_instr: vec![None; vis_tracks],
         channel_targets: vec![ChannelTarget::Sample; vis_tracks],
     };

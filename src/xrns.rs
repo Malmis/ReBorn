@@ -671,7 +671,7 @@ impl XrnsPlayer {
             let pan_r = 1.0 + ch_pan.min(0.0);
 
             let g = if audible {
-                voice.vol * voice.env * voice.attack_env * 0.48 * ch_vol
+                voice.vol * voice.env * voice.attack_env * 0.78 * ch_vol
             } else {
                 0.0
             };

@@ -487,10 +487,14 @@ impl TrackerController {
         self.loaded_sid_tune = None;
         self.loaded_xmrs_bytes = None;
         self.info = Some(info);
-        self.xrns_channel_muted = vec![false; num_ch];
-        self.xrns_channel_solo = vec![false; num_ch];
-        self.xrns_channel_vol = vec![1.0; num_ch];
-        self.xrns_channel_pan = vec![0.0; num_ch];
+        self.xrns_channel_muted = song.channel_muted.clone();
+        self.xrns_channel_muted.resize(num_ch, false);
+        self.xrns_channel_solo = song.channel_solo.clone();
+        self.xrns_channel_solo.resize(num_ch, false);
+        self.xrns_channel_vol = song.channel_volume.clone();
+        self.xrns_channel_vol.resize(num_ch, 1.0);
+        self.xrns_channel_pan = song.channel_pan.clone();
+        self.xrns_channel_pan.resize(num_ch, 0.0);
         self.xrns_channel_custom = vec![None; num_ch];
         self.xrns_channel_targets = song.channel_targets.clone();
         if self.xrns_channel_targets.len() < num_ch {
