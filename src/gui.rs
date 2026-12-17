@@ -2810,6 +2810,61 @@ impl RebornApp {
                                     });
                             }
                         });
+                        ui.add_space(10.0);
+                        let mut edit_sid_clicked = false;
+                        let mut edit_sid_and_link = false;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Redigera .SID i Trackern (3-spårs)")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(INK_DARK),
+                                    )
+                                    .fill(ACC_303_B),
+                                )
+                                .on_hover_text(
+                                    "Transkribera nuvarande SID-subtune till redigerbar 3-kanals tracker med SID-ljud (Pulse/Saw/Tri/Noise)",
+                                )
+                                .clicked()
+                            {
+                                edit_sid_clicked = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Redigera & Link -> ReBorn (303/808)")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(INK_DARK),
+                                    )
+                                    .fill(ACC_303_A),
+                                )
+                                .on_hover_text(
+                                    "Konvertera .SID till redigerbar tracker och koppla CH01-CH03 direkt till 303 A, 303 B och 808",
+                                )
+                                .clicked()
+                            {
+                                edit_sid_and_link = true;
+                            }
+                        });
+                        if edit_sid_clicked || edit_sid_and_link {
+                            let sr = self.shared.get_sample_rate();
+                            match self.tracker.convert_loaded_sid_to_xrns_editor(sr) {
+                                Ok(msg) => {
+                                    self.xrns_cursor_row = 0;
+                                    self.xrns_cursor_ch = 0;
+                                    if edit_sid_and_link {
+                                        let link_msg = self.tracker.xrns_toggle_auto_link_reborn();
+                                        self.status_text = Some((link_msg, false));
+                                    } else {
+                                        self.status_text = Some((msg, false));
+                                    }
+                                }
+                                Err(err) => self.status_text = Some((err, true)),
+                            }
+                        }
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("Tips: Du kan även välja \"SID-6581\" som syntmodell på 303 A eller 303 B ovan för eget C64-ljud i sequencer & tracker!")

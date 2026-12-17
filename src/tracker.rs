@@ -103,6 +103,7 @@ pub struct TrackerController {
     pub info: Option<TrackerInfo>,
     pub xrns_song: Option<crate::xrns::XrnsSong>,
     pub sid_meta: Option<crate::sid_player::SidMetadata>,
+    pub loaded_sid_tune: Option<crate::sid_player::SidTune>,
     pub loaded_xmrs_bytes: Option<Vec<u8>>,
     pub xrns_channel_muted: Vec<bool>,
     pub xrns_channel_custom: Vec<Option<String>>,
@@ -118,6 +119,7 @@ impl TrackerController {
             info: None,
             xrns_song: None,
             sid_meta: None,
+            loaded_sid_tune: None,
             loaded_xmrs_bytes: None,
             xrns_channel_muted: Vec::new(),
             xrns_channel_custom: Vec::new(),
@@ -225,6 +227,7 @@ impl TrackerController {
         });
         self.xrns_song = None;
         self.sid_meta = None;
+        self.loaded_sid_tune = None;
         self.loaded_xmrs_bytes = Some(bytes);
 
         self.shared.current_timeline_idx.store(0, Ordering::Relaxed);
@@ -331,6 +334,7 @@ impl TrackerController {
 
         self.xrns_song = None;
         self.loaded_xmrs_bytes = None;
+        self.loaded_sid_tune = Some(tune.clone());
         self.sid_meta = Some(meta);
         self.info = Some(TrackerInfo {
             title: title.clone(),
@@ -463,6 +467,7 @@ impl TrackerController {
 
         self.xrns_song = Some(song.clone());
         self.sid_meta = None;
+        self.loaded_sid_tune = None;
         self.loaded_xmrs_bytes = None;
         self.info = Some(info);
         self.xrns_channel_muted = vec![false; num_ch];
@@ -928,6 +933,22 @@ impl TrackerController {
         if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
             cmds.push(crate::xrns::XrnsCommand::RemoveChannel);
         }
+    }
+
+    /// Transcribe the currently loaded C64 `.sid` subtune into a live-editable 3-channel XRNS tracker song!
+    pub fn convert_loaded_sid_to_xrns_editor(&mut self, sample_rate: u32) -> Result<String, String> {
+        let tune = self
+            .loaded_sid_tune
+            .clone()
+            .ok_or_else(|| "Ingen .sid-fil laddad".to_string())?;
+        let subsong = self.shared.sid_current_subsong.load(Ordering::Relaxed);
+        let title = tune.meta.title.clone();
+        let (song, info) = crate::sid_player::transcribe_sid_to_xrns(&tune, subsong, sample_rate);
+        let rows = info.rows.len();
+        self.start_xrns_session(song, info, sample_rate, true);
+        Ok(format!(
+            "Konverterade C64 SID \"{title}\" (Subtune {subsong}) till redigerbar 3-spårs tracker ({rows} rader)!"
+        ))
     }
 
     /// Converts the currently loaded .xm/.mod/.s3m/.it module into a live-editable Renoise (.xrns) session!
