@@ -48,6 +48,12 @@ enum MainTab {
     Modules,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SoundBrowserTarget {
+    RackChannel(usize), // 0 = 303 A, 1 = 303 B, 2 = 808, 3 = 909
+    XrnsChannel(usize), // CH01..CH16 in MODULES
+}
+
 pub struct RebornApp {
     shared: Arc<SharedAudio>,
     params: RackParams,
@@ -75,6 +81,12 @@ pub struct RebornApp {
     xrns_cursor_ch: usize,
     xrns_edit_step: usize,
     xrns_base_oct: i32,
+    show_sound_browser: bool,
+    browser_target: SoundBrowserTarget,
+    browser_dir: Option<PathBuf>,
+    browser_entries: Vec<(String, PathBuf, bool)>,
+    browser_selected: Option<PathBuf>,
+    browser_filter: String,
 }
 
 impl RebornApp {
@@ -115,6 +127,12 @@ impl RebornApp {
             xrns_cursor_ch: 0,
             xrns_edit_step: 1,
             xrns_base_oct: 4,
+            show_sound_browser: false,
+            browser_target: SoundBrowserTarget::RackChannel(0),
+            browser_dir: None,
+            browser_entries: Vec::new(),
+            browser_selected: None,
+            browser_filter: String::new(),
         }
     }
 
@@ -442,10 +460,232 @@ impl RebornApp {
             .add_filter("Ljud & XI-instrument (.wav, .flac, .xi)", &["wav", "flac", "xi"])
             .pick_file()
         {
+            if let Some(parent) = path.parent() {
+                self.browser_dir = Some(parent.to_path_buf());
+                self.refresh_browser_dir();
+            }
             match self.shared.samples.load_for_channel(ch, &path) {
-                Ok(msg) => self.status_text = Some((msg, false)),
+                Ok(msg) => {
+                    if let Some(smp) = self.shared.samples.get_channel_sample(ch) {
+                        self.shared.preview_sample(smp);
+                    }
+                    self.status_text = Some((msg, false));
+                }
                 Err(err) => self.status_text = Some((err, true)),
             }
+        }
+    }
+
+    fn open_sound_browser(&mut self, target: SoundBrowserTarget) {
+        self.browser_target = target;
+        self.show_sound_browser = true;
+        if self.browser_dir.is_none() {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Välj mapp med ljud/instrument (.wav, .flac, .xi)")
+                .pick_folder()
+            {
+                self.browser_dir = Some(dir);
+                self.refresh_browser_dir();
+            }
+        } else {
+            self.refresh_browser_dir();
+        }
+    }
+
+    fn refresh_browser_dir(&mut self) {
+        self.browser_entries.clear();
+        let Some(dir) = &self.browser_dir else {
+            return;
+        };
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                dirs.push((name, p, true));
+            } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                let low = ext.to_ascii_lowercase();
+                if matches!(low.as_str(), "wav" | "flac" | "xi") {
+                    files.push((name, p, false));
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        self.browser_entries.extend(dirs);
+        self.browser_entries.extend(files);
+    }
+
+    fn apply_browser_file(&mut self, path: &std::path::Path) {
+        match self.browser_target {
+            SoundBrowserTarget::RackChannel(ch) => {
+                match self.shared.samples.load_for_channel(ch, path) {
+                    Ok(msg) => {
+                        if let Some(smp) = self.shared.samples.get_channel_sample(ch) {
+                            self.shared.preview_sample(smp);
+                        }
+                        self.status_text = Some((msg, false));
+                    }
+                    Err(err) => self.status_text = Some((err, true)),
+                }
+            }
+            SoundBrowserTarget::XrnsChannel(ch) => {
+                match self.tracker.xrns_set_channel_sample(ch, path) {
+                    Ok(msg) => {
+                        let _ = self.shared.preview_file(path);
+                        self.status_text = Some((msg, false));
+                    }
+                    Err(err) => self.status_text = Some((err, true)),
+                }
+            }
+        }
+    }
+
+    fn draw_sound_browser_window(&mut self, ctx: &egui::Context) {
+        if !self.show_sound_browser {
+            return;
+        }
+        let target_label = match self.browser_target {
+            SoundBrowserTarget::RackChannel(0) => "303 A".to_string(),
+            SoundBrowserTarget::RackChannel(1) => "303 B".to_string(),
+            SoundBrowserTarget::RackChannel(2) => "808".to_string(),
+            SoundBrowserTarget::RackChannel(3) => "909".to_string(),
+            SoundBrowserTarget::RackChannel(u) => format!("CH0{}", u + 1),
+            SoundBrowserTarget::XrnsChannel(ch) => format!("MODULES CH{:02}", ch + 1),
+        };
+        let mut open = self.show_sound_browser;
+        let mut new_dir: Option<PathBuf> = None;
+        let mut pick_folder = false;
+        let mut preview_path: Option<PathBuf> = None;
+        let mut apply_path: Option<PathBuf> = None;
+        let mut stop_prev = false;
+
+        egui::Window::new(format!("Bläddra & Provlyssna -> {target_label}"))
+            .open(&mut open)
+            .default_width(420.0)
+            .default_height(460.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Välj mapp...").clicked() {
+                        pick_folder = true;
+                    }
+                    if let Some(cur) = &self.browser_dir {
+                        if let Some(parent) = cur.parent() {
+                            if ui.small_button(".. Upp").clicked() {
+                                new_dir = Some(parent.to_path_buf());
+                            }
+                        }
+                    }
+                    if ui
+                        .add(egui::Button::new(RichText::new("Stopp").color(Color32::WHITE)).fill(ACC_RED).small())
+                        .clicked()
+                    {
+                        stop_prev = true;
+                    }
+                });
+                if let Some(dir) = &self.browser_dir {
+                    ui.label(RichText::new(dir.display().to_string()).size(9.5).color(TXT_MUTED));
+                } else {
+                    ui.label(RichText::new("Klicka 'Välj mapp...' för att bläddra bland .wav, .flac och .xi").size(10.0).color(ACC_303_B));
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Sök:").size(10.0).color(TXT_MUTED));
+                    ui.text_edit_singleline(&mut self.browser_filter);
+                });
+                ui.label(
+                    RichText::new("Klick = Provlyssna direkt  |  Dubbelklick eller 'Använd' = Lägg till på kanalen")
+                        .size(9.5)
+                        .color(ACC_CYAN),
+                );
+                ui.separator();
+
+                let filt = self.browser_filter.to_lowercase();
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for (name, path, is_dir) in &self.browser_entries {
+                        if !filt.is_empty() && !name.to_lowercase().contains(&filt) {
+                            continue;
+                        }
+                        if *is_dir {
+                            if ui
+                                .selectable_label(false, RichText::new(format!("[{name}]")).color(ACC_303_B))
+                                .clicked()
+                            {
+                                new_dir = Some(path.clone());
+                            }
+                        } else {
+                            let is_sel = self.browser_selected.as_ref() == Some(path);
+                            let resp = ui.selectable_label(
+                                is_sel,
+                                RichText::new(name).monospace().size(11.0).color(if is_sel { ACC_303_A } else { TXT_MAIN }),
+                            );
+                            if resp.clicked() {
+                                self.browser_selected = Some(path.clone());
+                                preview_path = Some(path.clone());
+                            }
+                            if resp.double_clicked() {
+                                apply_path = Some(path.clone());
+                            }
+                        }
+                    }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let sel = self.browser_selected.clone();
+                    if ui
+                        .add_enabled(sel.is_some(), egui::Button::new("Provlyssna igen"))
+                        .clicked()
+                    {
+                        preview_path = sel.clone();
+                    }
+                    if ui
+                        .add_enabled(
+                            sel.is_some(),
+                            egui::Button::new(
+                                RichText::new(format!("Använd på {target_label}"))
+                                    .strong()
+                                    .color(INK_DARK),
+                            )
+                            .fill(ACC_GREEN),
+                        )
+                        .clicked()
+                    {
+                        apply_path = sel;
+                    }
+                });
+            });
+
+        self.show_sound_browser = open;
+        if stop_prev {
+            self.shared.stop_preview();
+        }
+        if pick_folder {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Välj mapp med ljud/instrument (.wav, .flac, .xi)")
+                .pick_folder()
+            {
+                self.browser_dir = Some(dir);
+                self.browser_selected = None;
+                self.refresh_browser_dir();
+            }
+        }
+        if let Some(dir) = new_dir {
+            self.browser_dir = Some(dir);
+            self.browser_selected = None;
+            self.refresh_browser_dir();
+        }
+        if let Some(p) = preview_path {
+            match self.shared.preview_file(&p) {
+                Ok(n) => self.status_text = Some((format!("Provlyssnar: {n}"), false)),
+                Err(e) => self.status_text = Some((e, true)),
+            }
+        }
+        if let Some(p) = apply_path {
+            self.apply_browser_file(&p);
         }
     }
 
@@ -1496,6 +1736,9 @@ impl eframe::App for RebornApp {
                     });
             });
 
+        // Floating Sound Browser & Live Preview Window
+        self.draw_sound_browser_window(ctx);
+
         // Floating VST2 Parameter Window
         if self.show_vst_params {
             if let Some(info) = &vst_summary {
@@ -1558,6 +1801,8 @@ impl RebornApp {
         let u = self.selected_unit;
         let pat_idx = unit_pats[u];
         let mut load_smp = false;
+        let mut browse_smp = false;
+        let mut preview_smp = false;
         let mut clear_smp = false;
         let custom_smp = self.shared.samples.channel_name(u);
 
@@ -1607,12 +1852,21 @@ impl RebornApp {
                     ui.separator();
                     if let Some(sname) = &custom_smp {
                         ui.label(RichText::new(format!("SMP: {sname}")).size(10.0).color(ACC_CYAN));
+                        if ui.small_button("Lyssna").on_hover_text("Provlyssna på laddat ljud").clicked() {
+                            preview_smp = true;
+                        }
                         if ui.small_button("X").clicked() {
                             clear_smp = true;
                         }
                     }
-                    if ui.small_button("+ Ljud (.wav/.flac/.xi)").clicked() {
+                    if ui.small_button("+ Ljud").on_hover_text("Välj en .wav / .flac / .xi-fil").clicked() {
                         load_smp = true;
+                    }
+                    if ui
+                        .add(egui::Button::new(RichText::new("Bläddra & Provlyssna").size(9.5).color(ACC_303_B)).small())
+                        .clicked()
+                    {
+                        browse_smp = true;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1818,12 +2072,21 @@ impl RebornApp {
                     ui.separator();
                     if let Some(sname) = &custom_smp {
                         ui.label(RichText::new(format!("BD: {sname}")).size(10.0).color(ACC_CYAN));
+                        if ui.small_button("Lyssna").on_hover_text("Provlyssna på laddat ljud").clicked() {
+                            preview_smp = true;
+                        }
                         if ui.small_button("X").clicked() {
                             clear_smp = true;
                         }
                     }
-                    if ui.small_button("+ Ljud (.wav/.flac/.xi)").clicked() {
+                    if ui.small_button("+ Ljud").on_hover_text("Välj en .wav / .flac / .xi-fil").clicked() {
                         load_smp = true;
+                    }
+                    if ui
+                        .add(egui::Button::new(RichText::new("Bläddra & Provlyssna").size(9.5).color(ACC_303_B)).small())
+                        .clicked()
+                    {
+                        browse_smp = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1920,8 +2183,16 @@ impl RebornApp {
             _ => {}
         }
 
+        if preview_smp {
+            if let Some(smp) = self.shared.samples.get_channel_sample(u) {
+                self.shared.preview_sample(smp);
+            }
+        }
         if load_smp {
             self.handle_load_channel_sample(u);
+        }
+        if browse_smp {
+            self.open_sound_browser(SoundBrowserTarget::RackChannel(u));
         }
         if clear_smp {
             self.shared.samples.clear_channel(u);
@@ -2406,6 +2677,7 @@ impl RebornApp {
 
         let is_xrns = self.tracker.is_xrns();
         let mut xrns_load_ch: Option<usize> = None;
+        let mut xrns_browse_ch: Option<usize> = None;
         let mut xrns_remove_smp_ch: Option<usize> = None;
         let mut xrns_clear_ch: Option<usize> = None;
         let mut xrns_mute_ch: Option<usize> = None;
@@ -2685,8 +2957,15 @@ impl RebornApp {
                                                         Some((ch, crate::xrns::ChannelTarget::Sample));
                                                 }
                                                 if target == crate::xrns::ChannelTarget::Sample {
-                                                    if ui.small_button("+Ljud").clicked() {
+                                                    if ui.small_button("+Ljud").on_hover_text("Välj .wav / .flac / .xi").clicked() {
                                                         xrns_load_ch = Some(ch);
+                                                    }
+                                                    if ui
+                                                        .small_button("B")
+                                                        .on_hover_text("Bläddra & Provlyssna ljud i mapp")
+                                                        .clicked()
+                                                    {
+                                                        xrns_browse_ch = Some(ch);
                                                     }
                                                     if let Some(cn) = custom_name {
                                                         let short: String = cn.chars().take(5).collect();
@@ -2806,14 +3085,24 @@ impl RebornApp {
         if let Some(ch) = xrns_remove_smp_ch {
             self.tracker.xrns_remove_channel_sample(ch);
         }
+        if let Some(ch) = xrns_browse_ch {
+            self.open_sound_browser(SoundBrowserTarget::XrnsChannel(ch));
+        }
         if let Some(ch) = xrns_load_ch {
             if let Some(path) = rfd::FileDialog::new()
                 .set_title(format!("Välj nytt ljud/instrument (.wav/.flac/.xi) för CH{:02}", ch + 1))
                 .add_filter("Ljud & XI-instrument (.wav, .flac, .xi)", &["wav", "flac", "xi"])
                 .pick_file()
             {
+                if let Some(parent) = path.parent() {
+                    self.browser_dir = Some(parent.to_path_buf());
+                    self.refresh_browser_dir();
+                }
                 match self.tracker.xrns_set_channel_sample(ch, &path) {
-                    Ok(msg) => self.status_text = Some((msg, false)),
+                    Ok(msg) => {
+                        let _ = self.shared.preview_file(&path);
+                        self.status_text = Some((msg, false));
+                    }
                     Err(err) => self.status_text = Some((err, true)),
                 }
             }

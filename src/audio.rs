@@ -120,6 +120,7 @@ pub struct SharedAudio {
     pub midi_ccs: Mutex<Vec<(u8, u8)>>,
     pub midi_led: std::sync::atomic::AtomicBool,
     pub samples: Arc<SharedSamples>,
+    pub preview_req: Mutex<Option<Option<ChannelSample>>>, // Some(Some(s)) = play, Some(None) = stop
     pub peak_bits: AtomicU32,
     pub comp_gr_bits: AtomicU32,
     pub sample_rate: AtomicU32,
@@ -145,6 +146,7 @@ impl SharedAudio {
             midi_ccs: Mutex::new(Vec::new()),
             midi_led: std::sync::atomic::AtomicBool::new(false),
             samples: SharedSamples::new(),
+            preview_req: Mutex::new(None),
             peak_bits: AtomicU32::new(0.0_f32.to_bits()),
             comp_gr_bits: AtomicU32::new(0.0_f32.to_bits()),
             sample_rate: AtomicU32::new(44_100),
@@ -162,6 +164,27 @@ impl SharedAudio {
     pub fn get_comp_gr(&self) -> f32 {
         f32::from_bits(self.comp_gr_bits.load(Ordering::Relaxed))
     }
+
+    /// Trigger a live one-shot audition of a `ChannelSample` (auto-releases looped samples after ~1.8 s).
+    pub fn preview_sample(&self, sample: ChannelSample) {
+        if let Ok(mut req) = self.preview_req.lock() {
+            *req = Some(Some(sample));
+        }
+    }
+
+    /// Load and audition any `.wav`, `.flac`, or `.xi` file immediately.
+    pub fn preview_file(&self, path: &std::path::Path) -> Result<String, String> {
+        let smp = ChannelSample::load_file(path)?;
+        let name = smp.name.clone();
+        self.preview_sample(smp);
+        Ok(name)
+    }
+
+    pub fn stop_preview(&self) {
+        if let Ok(mut req) = self.preview_req.lock() {
+            *req = Some(None);
+        }
+    }
 }
 
 pub struct AudioEngine {
@@ -178,6 +201,9 @@ pub struct AudioEngine {
     mod_fx: ModFx,
     samplers: [SamplerVoice; 4],
     custom_samples: [Option<ChannelSample>; 4],
+    preview_voice: SamplerVoice,
+    preview_sample: Option<ChannelSample>,
+    preview_remaining: usize,
 
     // Sequencer clock
     sample_counter: f64,
@@ -207,6 +233,9 @@ impl AudioEngine {
                 SamplerVoice::new(sample_rate),
             ],
             custom_samples: [None, None, None, None],
+            preview_voice: SamplerVoice::new(sample_rate),
+            preview_sample: None,
+            preview_remaining: 0,
             sample_counter: 0.0,
             step_idx: 0,
             bar_idx: 0,
@@ -649,7 +678,18 @@ impl AudioEngine {
         let modded = self.mod_fx.process(summed, &ctrl.mod_fx);
         let reverbed = self.reverb.process(modded, &ctrl.reverb);
         let compressed = self.compressor.process(reverbed, &ctrl.compressor);
-        fast_tanh(compressed)
+        let preview_out = if let Some(psmp) = &self.preview_sample {
+            if self.preview_remaining > 0 {
+                self.preview_remaining -= 1;
+                if self.preview_remaining == 0 {
+                    self.preview_voice.release();
+                }
+            }
+            self.preview_voice.process(psmp, 0.85 * ctrl.master_volume)
+        } else {
+            0.0
+        };
+        fast_tanh(compressed + preview_out)
     }
 }
 
@@ -688,6 +728,21 @@ pub fn start_audio_stream(
                 }
                 if let Ok(smps) = shared.samples.slots.try_lock() {
                     engine.custom_samples = smps.clone();
+                }
+                if let Ok(mut preq) = shared.preview_req.try_lock() {
+                    if let Some(cmd) = preq.take() {
+                        match cmd {
+                            Some(smp) => {
+                                engine.preview_voice.trigger(&smp, 48.0, 48.0, false);
+                                engine.preview_remaining = (sample_rate * 1.8) as usize;
+                                engine.preview_sample = Some(smp);
+                            }
+                            None => {
+                                engine.preview_voice.release();
+                                engine.preview_remaining = 0;
+                            }
+                        }
+                    }
                 }
                 if let Ok(mut notes) = shared.midi_notes.try_lock() {
                     for ev in notes.drain(..) {
@@ -742,6 +797,21 @@ pub fn start_audio_stream(
                 }
                 if let Ok(smps) = shared.samples.slots.try_lock() {
                     engine.custom_samples = smps.clone();
+                }
+                if let Ok(mut preq) = shared.preview_req.try_lock() {
+                    if let Some(cmd) = preq.take() {
+                        match cmd {
+                            Some(smp) => {
+                                engine.preview_voice.trigger(&smp, 48.0, 48.0, false);
+                                engine.preview_remaining = (sample_rate * 1.8) as usize;
+                                engine.preview_sample = Some(smp);
+                            }
+                            None => {
+                                engine.preview_voice.release();
+                                engine.preview_remaining = 0;
+                            }
+                        }
+                    }
                 }
                 if let Ok(mut notes) = shared.midi_notes.try_lock() {
                     for ev in notes.drain(..) {

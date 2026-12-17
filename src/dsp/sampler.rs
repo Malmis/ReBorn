@@ -22,23 +22,9 @@ pub struct XiDecoded {
     pub loop_end: Option<usize>,
 }
 
-/// Shared custom samples for the 4 tracker channels:
-/// 0 = CH01 (Synth 1), 1 = CH02 (Synth 2), 2 = CH03 (Drum 1), 3 = CH04 (Drum 2)
-pub struct SharedSamples {
-    pub slots: Mutex<[Option<ChannelSample>; 4]>,
-}
-
-impl SharedSamples {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            slots: Mutex::new([None, None, None, None]),
-        })
-    }
-
-    pub fn load_for_channel(&self, ch: usize, path: &Path) -> Result<String, String> {
-        if ch >= 4 {
-            return Err("Ogiltig kanal".to_string());
-        }
+impl ChannelSample {
+    /// Load a `.wav`, `.flac`, or `.xi` file into a `ChannelSample` (also used for live preview).
+    pub fn load_file(path: &Path) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("Kunde inte läsa ljudfil: {e}"))?;
         let ext = path
             .extension()
@@ -72,19 +58,48 @@ impl SharedSamples {
                     .to_string()
             });
 
-        let sample = ChannelSample {
-            name: name.clone(),
+        Ok(Self {
+            name,
             data: Arc::new(mono),
             sample_rate: sr,
             loop_start,
             loop_end,
-        };
+        })
+    }
+}
+
+/// Shared custom samples for the 4 tracker channels:
+/// 0 = CH01 (Synth 1), 1 = CH02 (Synth 2), 2 = CH03 (Drum 1), 3 = CH04 (Drum 2)
+pub struct SharedSamples {
+    pub slots: Mutex<[Option<ChannelSample>; 4]>,
+}
+
+impl SharedSamples {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slots: Mutex::new([None, None, None, None]),
+        })
+    }
+
+    pub fn load_for_channel(&self, ch: usize, path: &Path) -> Result<String, String> {
+        if ch >= 4 {
+            return Err("Ogiltig kanal".to_string());
+        }
+        let sample = ChannelSample::load_file(path)?;
+        let name = sample.name.clone();
 
         if let Ok(mut guard) = self.slots.lock() {
             guard[ch] = Some(sample);
         }
 
         Ok(format!("Laddade ljud \"{name}\" på CH0{}", ch + 1))
+    }
+
+    pub fn get_channel_sample(&self, ch: usize) -> Option<ChannelSample> {
+        if ch >= 4 {
+            return None;
+        }
+        self.slots.lock().ok()?.get(ch)?.clone()
     }
 
     pub fn clear_channel(&self, ch: usize) {
