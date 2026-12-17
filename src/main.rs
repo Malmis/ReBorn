@@ -9,6 +9,7 @@ mod rbs;
 mod sequencer;
 mod sid_player;
 mod tracker;
+mod visualizer;
 mod vst_host;
 mod wav_export;
 mod xrns;

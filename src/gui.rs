@@ -46,6 +46,7 @@ enum MainTab {
     Tracker,
     Song,
     Modules,
+    Visual,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -87,6 +88,8 @@ pub struct RebornApp {
     browser_entries: Vec<(String, PathBuf, bool)>,
     browser_selected: Option<PathBuf>,
     browser_filter: String,
+    browser_preview_sample: Option<crate::dsp::sampler::ChannelSample>,
+    visualizer: crate::visualizer::VisualizerState,
 }
 
 impl RebornApp {
@@ -133,6 +136,8 @@ impl RebornApp {
             browser_entries: Vec::new(),
             browser_selected: None,
             browser_filter: String::new(),
+            browser_preview_sample: None,
+            visualizer: crate::visualizer::VisualizerState::default(),
         }
     }
 
@@ -634,6 +639,23 @@ impl RebornApp {
                 });
 
                 ui.separator();
+                if let Some(psmp) = &self.browser_preview_sample {
+                    crate::visualizer::draw_static_sample_waveform(
+                        ui,
+                        &psmp.data,
+                        psmp.loop_start,
+                        psmp.loop_end,
+                        44.0,
+                        ACC_CYAN,
+                        &format!(
+                            "{} ({:.0} Hz{})",
+                            psmp.name,
+                            psmp.sample_rate,
+                            if psmp.loop_start.is_some() { ", LOOP" } else { "" }
+                        ),
+                    );
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
                     let sel = self.browser_selected.clone();
                     if ui
@@ -679,8 +701,13 @@ impl RebornApp {
             self.refresh_browser_dir();
         }
         if let Some(p) = preview_path {
-            match self.shared.preview_file(&p) {
-                Ok(n) => self.status_text = Some((format!("Provlyssnar: {n}"), false)),
+            match crate::dsp::sampler::ChannelSample::load_file(&p) {
+                Ok(smp) => {
+                    let n = smp.name.clone();
+                    self.browser_preview_sample = Some(smp.clone());
+                    self.shared.preview_sample(smp);
+                    self.status_text = Some((format!("Provlyssnar: {n}"), false));
+                }
                 Err(e) => self.status_text = Some((e, true)),
             }
         }
@@ -1431,10 +1458,16 @@ impl eframe::App for RebornApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add_space(10.0);
-                            mini_vu_bar(ui, if !self.params.tb303_1.mute { peak * 0.85 } else { 0.0 }, 52.0, ACC_303_A, "A");
-                            mini_vu_bar(ui, if !self.params.tb303_2.mute { peak * 0.78 } else { 0.0 }, 52.0, ACC_303_B, "B");
-                            mini_vu_bar(ui, if !self.params.tr808.mute { peak * 0.90 } else { 0.0 }, 52.0, ACC_808, "8");
-                            mini_vu_bar(ui, if !self.params.tr909.mute { peak * 0.95 } else { 0.0 }, 52.0, ACC_909, "9");
+                            let ch_p = self
+                                .shared
+                                .visuals
+                                .try_lock()
+                                .map(|v| v.channel_peaks)
+                                .unwrap_or([0.0; 4]);
+                            mini_vu_bar(ui, (ch_p[0] * 1.4).min(1.0), 52.0, ACC_303_A, "A");
+                            mini_vu_bar(ui, (ch_p[1] * 1.4).min(1.0), 52.0, ACC_303_B, "B");
+                            mini_vu_bar(ui, (ch_p[2] * 1.4).min(1.0), 52.0, ACC_808, "8");
+                            mini_vu_bar(ui, (ch_p[3] * 1.4).min(1.0), 52.0, ACC_909, "9");
                             ui.add_space(8.0);
                             mini_vu_bar(ui, peak, 52.0, ACC_GREEN, "L");
                             mini_vu_bar(ui, peak * 0.97, 52.0, ACC_GREEN, "R");
@@ -1700,7 +1733,8 @@ impl eframe::App for RebornApp {
                                             (MainTab::Edit, "EDIT"),
                                             (MainTab::Tracker, "TRACKER"),
                                             (MainTab::Song, "SONG"),
-                                            (MainTab::Modules, "MODULES (.XRNS/.XM/.MID)"),
+                                            (MainTab::Modules, "MODULES (.SID/.XRNS/.XM/.MID)"),
+                                            (MainTab::Visual, "VISUAL"),
                                         ] {
                                             let on = self.main_tab == tab;
                                             if ui
@@ -1731,6 +1765,7 @@ impl eframe::App for RebornApp {
                                 MainTab::Tracker => self.draw_tracker_tab(ui, unit_pats, current_step),
                                 MainTab::Song => self.draw_song_tab(ui, current_bar),
                                 MainTab::Modules => self.draw_modules_tab(ui),
+                                MainTab::Visual => self.draw_visual_tab(ui),
                             }
                         });
                     });
@@ -2197,6 +2232,31 @@ impl RebornApp {
         if clear_smp {
             self.shared.samples.clear_channel(u);
             self.status_text = Some((format!("Återställde CH0{} till inbyggt ljud", u + 1), false));
+        }
+
+        // Compact static waveform preview when a custom sample (.wav/.flac/.xi) is loaded on this unit
+        if let Some(smp) = self.shared.samples.get_channel_sample(u) {
+            ui.add_space(6.0);
+            let col = match u {
+                0 => ACC_303_A,
+                1 => ACC_303_B,
+                2 => ACC_808,
+                _ => ACC_909,
+            };
+            crate::visualizer::draw_static_sample_waveform(
+                ui,
+                &smp.data,
+                smp.loop_start,
+                smp.loop_end,
+                38.0,
+                col,
+                &format!(
+                    "VÅGFORM: {} ({:.0} Hz{})",
+                    smp.name,
+                    smp.sample_rate,
+                    if smp.loop_start.is_some() { ", LOOP" } else { "" }
+                ),
+            );
         }
     }
 
@@ -3107,6 +3167,91 @@ impl RebornApp {
                 }
             }
         }
+    }
+
+    // ========================================================================
+    // TAB 5: VISUAL (Oscilloscope, 32-Band FFT Spectrum, Spectrogram & Channel Scopes)
+    // ========================================================================
+    fn draw_visual_tab(&mut self, ui: &mut Ui) {
+        use crate::visualizer::{
+            draw_oscilloscope, draw_spectrogram, draw_spectrum_analyzer, VisualizerSource,
+        };
+
+        let vis_snap = self
+            .shared
+            .visuals
+            .try_lock()
+            .map(|v| v.clone())
+            .unwrap_or_default();
+
+        // Source selector bar
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("KÄLLA:").strong().size(10.0).color(TXT_MUTED));
+            for src in VisualizerSource::ALL {
+                let active = self.visualizer.source == src;
+                let col = match src {
+                    VisualizerSource::Master => ACC_GREEN,
+                    VisualizerSource::Unit0 => ACC_303_A,
+                    VisualizerSource::Unit1 => ACC_303_B,
+                    VisualizerSource::Unit2 => ACC_808,
+                    VisualizerSource::Unit3 => ACC_909,
+                    VisualizerSource::Tracker => ACC_CYAN,
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(src.label())
+                                .strong()
+                                .size(10.0)
+                                .color(if active { INK_DARK } else { col }),
+                        )
+                        .fill(if active { col } else { BTN_DARK })
+                        .rounding(Rounding::same(4.0)),
+                    )
+                    .clicked()
+                {
+                    self.visualizer.source = src;
+                }
+            }
+        });
+
+        let (active_samples, active_col, scope_title): (&[f32], Color32, &str) = match self.visualizer.source {
+            VisualizerSource::Master => (&vis_snap.master_wave, ACC_GREEN, "MASTER OSCILLOSKOP / VÅGFORM"),
+            VisualizerSource::Unit0 => (&vis_snap.channel_waves[0], ACC_303_A, "303 A — LIVE VÅGFORM"),
+            VisualizerSource::Unit1 => (&vis_snap.channel_waves[1], ACC_303_B, "303 B — LIVE VÅGFORM"),
+            VisualizerSource::Unit2 => (&vis_snap.channel_waves[2], ACC_808, "808 — LIVE VÅGFORM"),
+            VisualizerSource::Unit3 => (&vis_snap.channel_waves[3], ACC_909, "909 — LIVE VÅGFORM"),
+            VisualizerSource::Tracker => (&vis_snap.tracker_wave, ACC_CYAN, "MODULES / SID — LIVE VÅGFORM"),
+        };
+
+        self.visualizer.update_from_samples(active_samples);
+
+        ui.add_space(6.0);
+        // 1. Live Oscilloscope
+        draw_oscilloscope(ui, active_samples, 96.0, active_col, scope_title);
+        ui.add_space(6.0);
+
+        // 2. Side-by-side 32-Band FFT Spectrum Analyzer + Rolling Spectrogram
+        ui.columns(2, |cols| {
+            draw_spectrum_analyzer(&mut cols[0], &self.visualizer, 150.0, active_col);
+            draw_spectrogram(&mut cols[1], &self.visualizer, 150.0);
+        });
+        ui.add_space(6.0);
+
+        // 3. All 4 ReBorn Hardware Channels Live Waveform Strip
+        ui.label(RichText::new("KANAL-VÅGFORMER (LIVE)").strong().size(9.5).color(TXT_MUTED));
+        ui.add_space(2.0);
+        let ch_meta = [
+            ("303 A", ACC_303_A),
+            ("303 B", ACC_303_B),
+            ("808", ACC_808),
+            ("909", ACC_909),
+        ];
+        ui.columns(4, |cols| {
+            for i in 0..4 {
+                draw_oscilloscope(&mut cols[i], &vis_snap.channel_waves[i], 68.0, ch_meta[i].1, ch_meta[i].0);
+            }
+        });
     }
 
     fn handle_tracker_keyboard_input(&mut self, ctx: &egui::Context, unit_pats: [usize; 4]) {

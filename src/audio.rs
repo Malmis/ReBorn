@@ -107,6 +107,25 @@ impl RackParams {
     }
 }
 
+#[derive(Clone)]
+pub struct AudioVisuals {
+    pub master_wave: [f32; 256],
+    pub channel_waves: [[f32; 128]; 4],
+    pub tracker_wave: [f32; 128],
+    pub channel_peaks: [f32; 4],
+}
+
+impl Default for AudioVisuals {
+    fn default() -> Self {
+        Self {
+            master_wave: [0.0; 256],
+            channel_waves: [[0.0; 128]; 4],
+            tracker_wave: [0.0; 128],
+            channel_peaks: [0.0; 4],
+        }
+    }
+}
+
 pub struct SharedAudio {
     pub params: Mutex<RackParams>,
     pub current_step: AtomicUsize,
@@ -121,6 +140,7 @@ pub struct SharedAudio {
     pub midi_led: std::sync::atomic::AtomicBool,
     pub samples: Arc<SharedSamples>,
     pub preview_req: Mutex<Option<Option<ChannelSample>>>, // Some(Some(s)) = play, Some(None) = stop
+    pub visuals: Mutex<AudioVisuals>,
     pub peak_bits: AtomicU32,
     pub comp_gr_bits: AtomicU32,
     pub sample_rate: AtomicU32,
@@ -147,6 +167,7 @@ impl SharedAudio {
             midi_led: std::sync::atomic::AtomicBool::new(false),
             samples: SharedSamples::new(),
             preview_req: Mutex::new(None),
+            visuals: Mutex::new(AudioVisuals::default()),
             peak_bits: AtomicU32::new(0.0_f32.to_bits()),
             comp_gr_bits: AtomicU32::new(0.0_f32.to_bits()),
             sample_rate: AtomicU32::new(44_100),
@@ -204,6 +225,7 @@ pub struct AudioEngine {
     preview_voice: SamplerVoice,
     preview_sample: Option<ChannelSample>,
     preview_remaining: usize,
+    pub last_ch_out: [f32; 4],
 
     // Sequencer clock
     sample_counter: f64,
@@ -236,6 +258,7 @@ impl AudioEngine {
             preview_voice: SamplerVoice::new(sample_rate),
             preview_sample: None,
             preview_remaining: 0,
+            last_ch_out: [0.0; 4],
             sample_counter: 0.0,
             step_idx: 0,
             bar_idx: 0,
@@ -611,6 +634,9 @@ impl AudioEngine {
             if ctrl.tb303_1.delay_send {
                 delay_bus += out_303_1;
             }
+            self.last_ch_out[0] = out_303_1;
+        } else {
+            self.last_ch_out[0] = 0.0;
         }
 
         // TB-303 #2 (or custom CH02 sample)
@@ -631,6 +657,9 @@ impl AudioEngine {
             if ctrl.tb303_2.delay_send {
                 delay_bus += out_303_2;
             }
+            self.last_ch_out[1] = out_303_2;
+        } else {
+            self.last_ch_out[1] = 0.0;
         }
 
         // TR-808 (+ custom CH03 sample if loaded)
@@ -650,6 +679,9 @@ impl AudioEngine {
             if ctrl.tr808.delay_send {
                 delay_bus += out_808;
             }
+            self.last_ch_out[2] = out_808;
+        } else {
+            self.last_ch_out[2] = 0.0;
         }
 
         // TR-909 (+ custom CH04 sample if loaded)
@@ -669,6 +701,9 @@ impl AudioEngine {
             if ctrl.tr909.delay_send {
                 delay_bus += out_909;
             }
+            self.last_ch_out[3] = out_909;
+        } else {
+            self.last_ch_out[3] = 0.0;
         }
 
         let pcf_out = self.pcf.process(pcf_bus, &ctrl.pcf);
@@ -716,6 +751,7 @@ pub fn start_audio_stream(
     let mut block_l = vec![0.0_f32; 4096];
     let mut block_r = vec![0.0_f32; 4096];
     let mut tracker_was_playing = false;
+    let mut vis_local = AudioVisuals::default();
 
     let err_fn = |err| eprintln!("Audio stream error: {err}");
 
@@ -766,12 +802,27 @@ pub fn start_audio_stream(
                 tracker_was_playing = tracker_now_playing;
 
                 let frames = (data.len() / channels).min(block_l.len());
+                let mut ch_peaks = [0.0_f32; 4];
                 for i in 0..frames {
                     let (tl, tr, trigs) = shared_tracker.pop_sample();
                     engine.handle_tracker_triggers(trigs);
                     let s = engine.process_sample(&cached_params, &shared);
+                    let t_mono = (tl + tr) * 0.5 * cached_params.seq.master_volume;
                     block_l[i] = s + tl * cached_params.seq.master_volume;
                     block_r[i] = s + tr * cached_params.seq.master_volume;
+
+                    for u in 0..4 {
+                        let cv = engine.last_ch_out[u];
+                        ch_peaks[u] = ch_peaks[u].max(cv.abs());
+                        if frames - i <= 128 {
+                            let idx = 128 - (frames - i);
+                            vis_local.channel_waves[u][idx] = cv;
+                        }
+                    }
+                    if frames - i <= 128 {
+                        let idx = 128 - (frames - i);
+                        vis_local.tracker_wave[idx] = t_mono;
+                    }
                 }
                 shared_vst.process_block(&mut block_l[..frames], &mut block_r[..frames]);
 
@@ -779,10 +830,19 @@ pub fn start_audio_stream(
                 for (i, frame) in data.chunks_mut(channels).take(frames).enumerate() {
                     let out_l = fast_tanh(block_l[i]);
                     let out_r = fast_tanh(block_r[i]);
+                    let mono = (out_l + out_r) * 0.5;
+                    if frames - i <= 256 {
+                        let idx = 256 - (frames - i);
+                        vis_local.master_wave[idx] = mono;
+                    }
                     peak = peak.max(out_l.abs()).max(out_r.abs());
                     for (ch, sample) in frame.iter_mut().enumerate() {
                         *sample = if ch % 2 == 0 { out_l } else { out_r };
                     }
+                }
+                vis_local.channel_peaks = ch_peaks;
+                if let Ok(mut v) = shared.visuals.try_lock() {
+                    *v = vis_local.clone();
                 }
                 shared.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
             },
