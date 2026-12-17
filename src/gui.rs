@@ -12,7 +12,7 @@ use crate::sequencer::{
 };
 use crate::tracker::{SharedTracker, TrackerController};
 use crate::vst_host::SharedVst;
-use crate::wav_export::export_wav;
+use crate::wav_export::{export_mp3, export_wav};
 use crate::xrns::export_xrns;
 use eframe::egui::{self, Color32, Frame, Margin, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
 use std::path::PathBuf;
@@ -401,6 +401,20 @@ impl RebornApp {
             .save_file()
         {
             match export_wav(&path, &self.params) {
+                Ok(msg) => self.status_text = Some((msg, false)),
+                Err(err) => self.status_text = Some((err, true)),
+            }
+        }
+    }
+
+    fn handle_export_mp3(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportera MP3 (320 kbps)")
+            .set_file_name("reborn_export.mp3")
+            .add_filter("MP3 Audio (.mp3)", &["mp3"])
+            .save_file()
+        {
+            match export_mp3(&path, &self.params) {
                 Ok(msg) => self.status_text = Some((msg, false)),
                 Err(err) => self.status_text = Some((err, true)),
             }
@@ -929,6 +943,10 @@ impl eframe::App for RebornApp {
                             ui.separator();
                             if ui.button("Export WAV (.wav)").clicked() {
                                 self.handle_export_wav();
+                                ui.close_menu();
+                            }
+                            if ui.button("Export MP3 (.mp3)").clicked() {
+                                self.handle_export_mp3();
                                 ui.close_menu();
                             }
                             if ui.button("Export Renoise (.xrns)").clicked() {
