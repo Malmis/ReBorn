@@ -61,7 +61,7 @@ En native desktop-synthesizer, trummaskin och tracker i **Rust**, inspirerad av 
 - **`.reborn` / `.json`**: Sparar och öppnar hela projektet förlustfritt (alla 8 patterns, reglagelägen, inspelad låt och automation).
 - **`.rbs` (Propellerhead ReBirth)**: Importstöd för både **ReBirth 2.x** (`CAT ` / `RB40` IFF-format) och **ReBirth 1.x** (`MThd` MIDI/SysEx).
 - **`.flp` (Fruity Loops / FL Studio)**: Importstöd som läser `FLhd`/`FLdt` binärformat (titel, BPM, PPQ och Piano Roll-noter) rakt in i ReBorn-patterns.
-- **Export WAV & MP3**: Offline-renderar din inspelade låt (inklusive all automation) eller 4 takter av ditt nuvarande pattern direkt till antingen 16-bitars 44,1 kHz stereo **`.wav`** eller 320 kbps stereo **`.mp3`** (via inbyggd LAME-kodare med ID3-taggar).
+- **Export WAV & MP3 (Rack + Tracker/SID/XM/MOD)**: Offline-renderar både din inspelade ReBorn-låt/pattern (via `FILE`-menyn) **och** valfri öppen **`.sid` / `.xm` / `.mod` / `.s3m` / `.it` / `.mid` / `.xrns`**-låt direkt från **`MODULES`** (inklusive länkade ReBorn-moduler och tracker-FX!) till 16-bitars 44,1 kHz stereo **`.wav`** eller 320 kbps stereo **`.mp3`** (inbyggd LAME-kodare med ID3-taggar).
 - **MIDI-stöd (`MIDI`-menyn + grön MIDI-LED + `.mid` import/export)**:
   - **Live MIDI-inmatning**: Spela **TB-303 #1** (Ch 1), **TB-303 #2** (Ch 2), **TR-808 / TR-909** (Ch 10) och laddade **VST2-syntar** direkt med MIDI-keyboard.
   - **MIDI-inmatning i Tracker**: Med `EDIT: ON` i både **REBORN 4-CH TRACKER** och **RENOISE (`.XRNS`)**-editorn skrivs noter från ditt MIDI-keyboard direkt in vid markören och stegar automatiskt med `STEP`!

@@ -382,6 +382,12 @@ impl AudioEngine {
         }
     }
 
+    /// Render one DSP sample for linked tracker modules without advancing the ReBorn step sequencer.
+    pub fn process_linked_offline_sample(&mut self, params: &RackParams) -> f32 {
+        let ctrl = params.capture_controls();
+        self.render_dsp(&ctrl)
+    }
+
     /// Offline render helper for WAV export (no shared atomics needed)
     pub fn process_offline_sample(&mut self, params: &RackParams, bar_out: &mut usize) -> f32 {
         if !self.was_playing {

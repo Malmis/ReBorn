@@ -12,7 +12,7 @@ use crate::sequencer::{
 };
 use crate::tracker::{SharedTracker, TrackerController};
 use crate::vst_host::SharedVst;
-use crate::wav_export::{export_mp3, export_wav};
+use crate::wav_export::{export_mp3, export_tracker_audio, export_wav};
 use crate::xrns::export_xrns;
 use eframe::egui::{self, Color32, Frame, Margin, Pos2, Rect, RichText, Rounding, Stroke, Ui, Vec2};
 use std::path::PathBuf;
@@ -2693,6 +2693,55 @@ impl RebornApp {
                     .clicked()
                 {
                     self.tracker_scope_mode = self.tracker_scope_mode.toggle();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Export MP3").strong().size(9.5).color(INK_DARK))
+                            .fill(ACC_303_A),
+                    )
+                    .on_hover_text("Exportera öppen .SID / .XM / .MOD / .S3M / .IT / .MID / .XRNS till 320 kbps MP3")
+                    .clicked()
+                {
+                    let default_name = self
+                        .tracker
+                        .info
+                        .as_ref()
+                        .map(|i| format!("{}.mp3", i.title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")))
+                        .unwrap_or_else(|| "tracker_export.mp3".to_string());
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Exportera Tracker-låt till MP3 (320 kbps)")
+                        .set_file_name(&default_name)
+                        .add_filter("MP3 Audio (.mp3)", &["mp3"])
+                        .save_file()
+                    {
+                        match export_tracker_audio(&path, true, &self.tracker, &self.params) {
+                            Ok(msg) => self.status_text = Some((msg, false)),
+                            Err(err) => self.status_text = Some((err, true)),
+                        }
+                    }
+                }
+                if ui
+                    .small_button("Export WAV")
+                    .on_hover_text("Exportera öppen .SID / .XM / .MOD / .S3M / .IT / .MID / .XRNS till 16-bit WAV")
+                    .clicked()
+                {
+                    let default_name = self
+                        .tracker
+                        .info
+                        .as_ref()
+                        .map(|i| format!("{}.wav", i.title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_")))
+                        .unwrap_or_else(|| "tracker_export.wav".to_string());
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Exportera Tracker-låt till WAV")
+                        .set_file_name(&default_name)
+                        .add_filter("WAV Audio (.wav)", &["wav"])
+                        .save_file()
+                    {
+                        match export_tracker_audio(&path, false, &self.tracker, &self.params) {
+                            Ok(msg) => self.status_text = Some((msg, false)),
+                            Err(err) => self.status_text = Some((err, true)),
+                        }
+                    }
                 }
             }
         });
