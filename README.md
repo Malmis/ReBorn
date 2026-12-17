@@ -1,10 +1,22 @@
-# ReBorn RB-338
+# ReBorn-338
 
-En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klassiska **Propellerhead ReBirth RB-338**. Byggd med `cpal` (WASAPI) för låg latens i realtid och `eframe`/`egui` för ett klassiskt hårdvarurack-gränssnitt.
+En native desktop-synthesizer, trummaskin och tracker i **Rust**, inspirerad av **Propellerhead ReBirth RB-338** med ett modernt mörkt 3-zons gränssnitt. Byggd med `cpal` (WASAPI) för låg latens i realtid och `eframe`/`egui` med glödande bågrattar (`arc_knob`).
 
 ---
 
 ## Funktioner
+
+### Modernt 3-zons arbetsflöde
+- **Topprad & 4 färgkodade maskinkort (`303 A` orange, `303 B` gul, `808` magenta, `909` sand)**:
+  - Direkt kontroll över modellval, **Mute (`M`)**, **Solo (`S`)**, pattern-stegning (`< A1 >`), 16-stegs mini-LEDs, `LEVEL`/`PAN`/`DELAY`-rattar och `DIST`/`PCF`/`DLY`-sends.
+  - Digitala displayer för **SHUFFLE**, **TEMPO**, **POSITION**, `PATTERN`/`SONG`-väljare, `PLAY`/`STOP`/`REC`, `LINK`/`INDEP` samt `FILE`- och `MIDI`-menyer med grön MIDI-LED.
+- **Huvudpanel med 4 flikar**:
+  - **`EDIT`**: Rymlig redigerare för den valda maskinen med stora bågrattar + 5×16-matris (Note, Up, Down, Accent, Slide) för syntar eller 8 rattar + 9×16-matris för trummaskiner.
+  - **`TRACKER`**: Färgkodad 4-kanals tracker med färgpunkter för 808/909, QWERTY- och MIDI-keyboardinmatning samt egen WAV/FLAC-sampler per kanal.
+  - **`SONG`**: 4-spårs horisontellt arrangemangsnät med klickbara färgkodade pattern-block per takt.
+  - **`MODULES`**: Inbyggd **Renoise (`.xrns`)**-editor och modulspelare för `.mid`, `.xm`, `.mod`, `.s3m`, `.it`, `.sid` och `.dw`.
+- **PATTERNS-kolumn (mitten-höger)**: 4 staplade `A1–B4`-matriser för snabb växling, plus **`GENERATE`** (slumpgenerator för acid-bas & trumkomp), **`IMPORT MIDI`**, **`COPY`**, **`PASTE`** och **`CLEAR`**.
+- **FX & MASTER-kolumn (längst till höger)**: `DELAY`, `DIST`, `PCF`, `COMP` (med grön GR-mätare), `REVERB`, `MOD FX`, `VST2` samt `MASTER` med 4-kanals + L/R VU-mätare.
 
 ### 4 utbytbara hårdvarumoduler (klassisk RB-338-uppsättning som standard)
 - **2× Synt-platser (standard: `TB-303` + `TB-303`)** — byt fritt direkt på modulen mellan:
@@ -52,7 +64,7 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
   - **Live MIDI-inmatning**: Spela **TB-303 #1** (Ch 1), **TB-303 #2** (Ch 2), **TR-808 / TR-909** (Ch 10) och laddade **VST2-syntar** direkt med MIDI-keyboard.
   - **MIDI-inmatning i Tracker**: Med `EDIT: ON` i både **REBORN 4-CH TRACKER** och **RENOISE (`.XRNS`)**-editorn skrivs noter från ditt MIDI-keyboard direkt in vid markören och stegar automatiskt med `STEP`!
   - **MIDI CC**: `CC 74` (Cutoff), `CC 71` (Reso), `CC 1` (EnvMod), `CC 75` (Decay), `CC 7` (Master Vol), `CC 91` (Delay Level), `CC 93` (Distortion Amount).
-  - **`.mid` (Standard MIDI File)**: Öppna `.mid`-filer via **Öppna** och exportera flerkanals `.mid`-filer via **Export MIDI**.
+  - **`.mid` (Standard MIDI File)**: Öppna `.mid`-filer direkt i både **Rack** (`FILE` → Öppna / `IMPORT MIDI`) och i **Tracker/Modules** (`Öppna .xrns/.mid/.xm/...`) samt exportera flerkanals `.mid`-filer via **Export MIDI**.
 
 ---
 

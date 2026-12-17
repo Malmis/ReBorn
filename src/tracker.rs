@@ -15,6 +15,7 @@ const NOTE_STR: [&str; 12] = [
 #[derive(Clone, Debug)]
 pub struct TrackerRowView {
     pub order_idx: usize,
+    #[allow(dead_code)]
     pub pattern_idx: usize,
     pub row_idx: usize,
     pub cells: Vec<String>,

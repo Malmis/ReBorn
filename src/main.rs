@@ -32,8 +32,8 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1160.0, 880.0])
-            .with_title("ReBorn RB-338"),
+            .with_inner_size([1340.0, 840.0])
+            .with_title("ReBorn-338"),
         ..Default::default()
     };
 

@@ -27,7 +27,9 @@ pub struct VstParamInfo {
 
 pub struct VstInfoSummary {
     pub name: String,
+    #[allow(dead_code)]
     pub vendor: String,
+    #[allow(dead_code)]
     pub is_synth: bool,
     pub num_params: i32,
     pub has_editor: bool,
