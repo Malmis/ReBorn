@@ -1,8 +1,10 @@
 mod audio;
 mod dsp;
+mod flp;
 mod gui;
 mod knob;
 mod midi;
+mod midi_file;
 mod rbs;
 mod sequencer;
 mod tracker;

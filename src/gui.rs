@@ -2,8 +2,10 @@ use crate::audio::{RackParams, SharedAudio};
 use crate::dsp::drums::{DrumModel, DrumParams, DRUM_NAMES, NUM_DRUM_VOICES};
 use crate::dsp::effects::{ModFxMode, PcfMode};
 use crate::dsp::tb303::{SynthModel, Tb303Params, Waveform};
+use crate::flp::import_flp;
 use crate::knob::{led_display, rotary_knob, vertical_fader};
 use crate::midi::MidiManager;
+use crate::midi_file::{export_midi, import_midi};
 use crate::rbs::{load_song, save_song};
 use crate::sequencer::{
     DrumPattern, Pattern, Tb303Step, NOTE_NAMES, NUM_PATTERNS, NUM_STEPS, PATTERN_NAMES,
@@ -169,11 +171,16 @@ impl RebornApp {
 
     fn handle_open(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Öppna ReBirth / Reborn / Renoise / Tracker-fil")
+            .set_title("Öppna ReBirth / Reborn / FL Studio / Renoise / Tracker / MIDI")
             .add_filter(
                 "Alla låtformat",
-                &["rbs", "reborn", "json", "xrns", "xm", "mod", "s3m", "it", "sid", "dw"],
+                &[
+                    "rbs", "reborn", "json", "flp", "mid", "midi", "xrns", "xm", "mod", "s3m",
+                    "it", "sid", "dw",
+                ],
             )
+            .add_filter("FL Studio / Fruity Loops (.flp)", &["flp"])
+            .add_filter("MIDI-filer (.mid)", &["mid", "midi"])
             .add_filter("Renoise Song (.xrns)", &["xrns"])
             .add_filter("Tracker-moduler (.xm/.mod/.s3m/.it)", &["xm", "mod", "s3m", "it", "sid", "dw"])
             .add_filter("ReBirth Song (.rbs)", &["rbs"])
@@ -185,6 +192,28 @@ impl RebornApp {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            if ext == "flp" {
+                match import_flp(&path) {
+                    Ok((p, msg)) => {
+                        self.params = p;
+                        self.current_file = None;
+                        self.status_text = Some((msg, false));
+                    }
+                    Err(err) => self.status_text = Some((err, true)),
+                }
+                return;
+            }
+            if matches!(ext.as_str(), "mid" | "midi") {
+                match import_midi(&path) {
+                    Ok((p, msg)) => {
+                        self.params = p;
+                        self.current_file = None;
+                        self.status_text = Some((msg, false));
+                    }
+                    Err(err) => self.status_text = Some((err, true)),
+                }
+                return;
+            }
             if matches!(ext.as_str(), "xrns" | "xm" | "mod" | "s3m" | "it" | "sid" | "dw") {
                 self.load_tracker_path(&path);
                 return;
@@ -224,6 +253,20 @@ impl RebornApp {
             .save_file()
         {
             match export_xrns(&path, &self.params) {
+                Ok(msg) => self.status_text = Some((msg, false)),
+                Err(err) => self.status_text = Some((err, true)),
+            }
+        }
+    }
+
+    fn handle_export_midi(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Exportera som Standard MIDI-fil (.mid)")
+            .set_file_name("reborn_song.mid")
+            .add_filter("MIDI File (.mid)", &["mid"])
+            .save_file()
+        {
+            match export_midi(&path, &self.params) {
                 Ok(msg) => self.status_text = Some((msg, false)),
                 Err(err) => self.status_text = Some((err, true)),
             }
@@ -1782,6 +1825,76 @@ impl eframe::App for RebornApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
 
+        // Drain incoming MIDI tracker notes when in Tracker Edit mode
+        let mut midi_tracker_notes = Vec::new();
+        if let Ok(mut tq) = self.shared.midi_tracker_notes.try_lock() {
+            if !tq.is_empty() {
+                midi_tracker_notes.extend(tq.drain(..));
+            }
+        }
+        if !midi_tracker_notes.is_empty() && self.view_mode == ViewMode::Tracker {
+            match self.tracker_tab {
+                TrackerTab::RebornGrid if self.tracker_edit_mode => {
+                    let unit_pats = self.params.seq.unit_patterns;
+                    for (_ch, note) in midi_tracker_notes {
+                        let row = self.tracker_cursor_row;
+                        let semi = note % 12;
+                        let oct = ((note as i32 / 12) - 3).clamp(-1, 1) as i8;
+                        match self.tracker_cursor_ch {
+                            0 => {
+                                let p = unit_pats[0].min(NUM_PATTERNS - 1);
+                                let st = &mut self.params.seq.patterns[p].tb303_1[row];
+                                st.gate = true;
+                                st.note = semi;
+                                st.octave = oct;
+                            }
+                            1 => {
+                                let p = unit_pats[1].min(NUM_PATTERNS - 1);
+                                let st = &mut self.params.seq.patterns[p].tb303_2[row];
+                                st.gate = true;
+                                st.note = semi;
+                                st.octave = oct;
+                            }
+                            2 | 3 => {
+                                let v = (note as usize) % NUM_DRUM_VOICES;
+                                if self.tracker_cursor_ch == 2 {
+                                    let p = unit_pats[2].min(NUM_PATTERNS - 1);
+                                    self.params.seq.patterns[p].tr808.steps[v][row] = true;
+                                } else {
+                                    let p = unit_pats[3].min(NUM_PATTERNS - 1);
+                                    self.params.seq.patterns[p].tr909.steps[v][row] = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        self.tracker_cursor_row =
+                            (self.tracker_cursor_row + self.tracker_edit_step) % NUM_STEPS;
+                    }
+                }
+                TrackerTab::ModulePlayer if self.tracker.is_xrns() && self.xrns_edit_mode => {
+                    let total_rows = self
+                        .tracker
+                        .info
+                        .as_ref()
+                        .map(|i| i.rows.len())
+                        .unwrap_or(0);
+                    if total_rows > 0 {
+                        for (_ch, note) in midi_tracker_notes {
+                            self.tracker.xrns_set_cell_exact(
+                                self.xrns_cursor_row.min(total_rows - 1),
+                                self.xrns_cursor_ch,
+                                Some(note as i32),
+                                Some(self.xrns_selected_inst),
+                            );
+                            self.xrns_cursor_row =
+                                (self.xrns_cursor_row + self.xrns_edit_step) % total_rows;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // Live-animate knobs during SONG playback
         if self.params.seq.playing && self.params.seq.song_mode && !self.params.seq.recording {
             if let Ok(pc) = self.shared.playback_controls.try_lock() {
@@ -2058,6 +2171,13 @@ impl eframe::App for RebornApp {
                         self.handle_export_xrns();
                     }
                     if ui
+                        .button("Export MIDI")
+                        .on_hover_text("Exportera patterns/låt som Standard MIDI-fil (.mid)")
+                        .clicked()
+                    {
+                        self.handle_export_midi();
+                    }
+                    if ui
                         .button("Reset")
                         .on_hover_text("Återställ alla reglage till ursprungsläge")
                         .clicked()
@@ -2069,7 +2189,18 @@ impl eframe::App for RebornApp {
                         ));
                     }
 
-                    // MIDI Input selector popup
+                    // MIDI Input selector popup + live green activity LED
+                    let midi_active = self.shared.midi_led.swap(false, Ordering::Relaxed);
+                    let (led_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
+                    let led_col = if midi_active {
+                        Color32::from_rgb(70, 255, 110)
+                    } else if self.midi.connected_port.is_some() {
+                        Color32::from_rgb(45, 145, 75)
+                    } else {
+                        Color32::from_rgb(55, 60, 68)
+                    };
+                    ui.painter().circle_filled(led_r.center(), 4.0, led_col);
+
                     let midi_label = match &self.midi.connected_port {
                         Some(_) => "MIDI: ON",
                         None => "MIDI",

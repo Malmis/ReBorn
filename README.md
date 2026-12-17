@@ -46,12 +46,13 @@ En native desktop-synthesizer och trummaskin i **Rust**, inspirerad av den klass
   - **Export XRNS**: Exportera dina ReBorn-patterns tillsammans med syntetiserade WAV-samplingar direkt som en giltig **Renoise `.xrns`**-fil för vidare redigering i Renoise!
 - **`.reborn` / `.json`**: Sparar och öppnar hela projektet förlustfritt (alla 8 patterns, reglagelägen, inspelad låt och automation).
 - **`.rbs` (Propellerhead ReBirth)**: Importstöd för både **ReBirth 2.x** (`CAT ` / `RB40` IFF-format) och **ReBirth 1.x** (`MThd` MIDI/SysEx).
+- **`.flp` (Fruity Loops / FL Studio)**: Importstöd som läser `FLhd`/`FLdt` binärformat (titel, BPM, PPQ och Piano Roll-noter) rakt in i ReBorn-patterns.
 - **Export WAV**: Offline-renderar din inspelade låt (inklusive all automation) eller 4 takter av ditt nuvarande pattern direkt till en 16-bitars 44,1 kHz stereo `.wav`-fil.
-- **MIDI-stöd (`MIDI`-menyn)**: Anslut MIDI-keyboard eller MIDI-controller:
-  - **Kanal 1**: Spela **TB-303 #1** live
-  - **Kanal 2**: Spela **TB-303 #2** live
-  - **Kanal 10**: Trigga **TR-808 / TR-909** (GM-trummappning)
-  - **MIDI CC**: `CC 74` (Cutoff), `CC 71` (Reso), `CC 1` (EnvMod), `CC 75` (Decay), `CC 7` (Master Vol), `CC 91` (Delay Level), `CC 93` (Distortion Amount)
+- **MIDI-stöd (`MIDI`-menyn + grön MIDI-LED + `.mid` import/export)**:
+  - **Live MIDI-inmatning**: Spela **TB-303 #1** (Ch 1), **TB-303 #2** (Ch 2), **TR-808 / TR-909** (Ch 10) och laddade **VST2-syntar** direkt med MIDI-keyboard.
+  - **MIDI-inmatning i Tracker**: Med `EDIT: ON` i både **REBORN 4-CH TRACKER** och **RENOISE (`.XRNS`)**-editorn skrivs noter från ditt MIDI-keyboard direkt in vid markören och stegar automatiskt med `STEP`!
+  - **MIDI CC**: `CC 74` (Cutoff), `CC 71` (Reso), `CC 1` (EnvMod), `CC 75` (Decay), `CC 7` (Master Vol), `CC 91` (Delay Level), `CC 93` (Distortion Amount).
+  - **`.mid` (Standard MIDI File)**: Öppna `.mid`-filer via **Öppna** och exportera flerkanals `.mid`-filer via **Export MIDI**.
 
 ---
 
@@ -80,8 +81,10 @@ reborn/
 │   ├── xrns.rs          # Renoise .xrns ZIP/XML/FLAC/WAV-import, uppspelning & export
 │   ├── vst_host.rs      # 64-bit VST2 plugin-host (.dll), ljud/MIDI & Win32 GUI-fönster
 │   ├── rbs.rs           # Spara/öppna .reborn samt import av gamla .rbs-filer
+│   ├── flp.rs           # FL Studio / Fruity Loops .flp binärimport (FLhd/FLdt)
 │   ├── wav_export.rs    # Offline-rendering till 16-bitars 44,1 kHz stereo WAV
-│   ├── midi.rs          # MIDI-ingång för live-spelning och CC-styrning (midir)
+│   ├── midi.rs          # MIDI-ingång för live-spelning, tracker-inmatning & CC (midir)
+│   ├── midi_file.rs     # Standard MIDI File (.mid) flerkanals-import & export
 │   ├── gui.rs           # ReBirth RB-338 rack-gränssnitt (egui)
 │   ├── knob.rs          # Anpassade hårdvarukomponenter (rattar, reglar, LED)
 │   └── dsp/

@@ -70,6 +70,7 @@ impl MidiManager {
                     match status {
                         // Note On
                         0x90 => {
+                            shared.midi_led.store(true, std::sync::atomic::Ordering::Relaxed);
                             if let Ok(mut q) = shared.midi_notes.try_lock() {
                                 if d2 > 0 {
                                     q.push(MidiEvent::NoteOn {
@@ -81,6 +82,11 @@ impl MidiManager {
                                     q.push(MidiEvent::NoteOff { channel });
                                 }
                             }
+                            if d2 > 0 {
+                                if let Ok(mut tq) = shared.midi_tracker_notes.try_lock() {
+                                    tq.push((channel, d1));
+                                }
+                            }
                         }
                         // Note Off
                         0x80 => {
@@ -90,6 +96,7 @@ impl MidiManager {
                         }
                         // Control Change (CC)
                         0xB0 => {
+                            shared.midi_led.store(true, std::sync::atomic::Ordering::Relaxed);
                             if let Ok(mut ccs) = shared.midi_ccs.try_lock() {
                                 ccs.push((d1, d2));
                             }
