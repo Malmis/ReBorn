@@ -317,11 +317,12 @@ impl RebornApp {
 
     fn handle_open_tracker_module(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Öppna Renoise / Tracker / MIDI (.xrns / .mid / .xm / .mod / .s3m / .it)")
+            .set_title("Öppna SID / Renoise / Tracker / MIDI (.sid / .xrns / .mid / .xm / .mod / .it)")
             .add_filter(
-                "Renoise, Tracker & MIDI",
-                &["xrns", "mid", "midi", "xm", "mod", "s3m", "it", "sid", "dw"],
+                "SID, Renoise, Tracker & MIDI",
+                &["sid", "xrns", "mid", "midi", "xm", "mod", "s3m", "it", "dw"],
             )
+            .add_filter("Commodore 64 SID (.sid)", &["sid"])
             .add_filter("MIDI-filer (.mid)", &["mid", "midi"])
             .pick_file()
         {
@@ -926,22 +927,27 @@ impl eframe::App for RebornApp {
                         let sub_n = (current_step % 4) + 1;
                         readout_box(ui, "POSITION", &format!("{bar_n}.{beat_n}.{sub_n}"), 68.0);
 
-                        // Interactive TEMPO box
+                        // Interactive TEMPO box (fixed width so right_to_left doesn't stretch/collapse it)
                         Frame::none()
                             .fill(Color32::from_rgb(12, 14, 19))
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .rounding(Rounding::same(4.0))
-                            .inner_margin(Margin::symmetric(6.0, 2.0))
+                            .inner_margin(Margin::symmetric(4.0, 2.0))
                             .show(ui, |ui| {
-                                ui.vertical_centered(|ui| {
-                                    ui.label(RichText::new("TEMPO").size(7.5).color(TXT_MUTED));
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.params.seq.bpm)
-                                            .range(60.0..=200.0)
-                                            .speed(0.4)
-                                            .fixed_decimals(1),
-                                    );
-                                });
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(62.0, 28.0),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.label(RichText::new("TEMPO").size(7.5).color(TXT_MUTED));
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.params.seq.bpm)
+                                                .range(60.0..=200.0)
+                                                .speed(0.4)
+                                                .fixed_decimals(1),
+                                        );
+                                    },
+                                );
                             });
 
                         // Interactive SHUFFLE box
@@ -949,23 +955,28 @@ impl eframe::App for RebornApp {
                             .fill(Color32::from_rgb(12, 14, 19))
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .rounding(Rounding::same(4.0))
-                            .inner_margin(Margin::symmetric(6.0, 2.0))
+                            .inner_margin(Margin::symmetric(4.0, 2.0))
                             .show(ui, |ui| {
-                                ui.vertical_centered(|ui| {
-                                    ui.label(RichText::new("SHUFFLE").size(7.5).color(TXT_MUTED));
-                                    let mut pct = self.params.seq.swing * 100.0;
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut pct)
-                                                .range(0.0..=75.0)
-                                                .speed(0.5)
-                                                .fixed_decimals(1),
-                                        )
-                                        .changed()
-                                    {
-                                        self.params.seq.swing = (pct / 100.0).clamp(0.0, 0.75);
-                                    }
-                                });
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(62.0, 28.0),
+                                    egui::Layout::top_down(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.label(RichText::new("SHUFFLE").size(7.5).color(TXT_MUTED));
+                                        let mut pct = self.params.seq.swing * 100.0;
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut pct)
+                                                    .range(0.0..=75.0)
+                                                    .speed(0.5)
+                                                    .fixed_decimals(1),
+                                            )
+                                            .changed()
+                                        {
+                                            self.params.seq.swing = (pct / 100.0).clamp(0.0, 0.75);
+                                        }
+                                    },
+                                );
                             });
                     });
                 });
@@ -2179,7 +2190,7 @@ impl RebornApp {
     // ========================================================================
     fn draw_modules_tab(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Öppna .xrns / .mid / .xm / .mod / .it").clicked() {
+            if ui.button("Öppna .sid / .xrns / .mid / .xm / .mod").clicked() {
                 self.handle_open_tracker_module();
             }
             if ui.button("Ny Renoise-låt").clicked() {
@@ -2224,7 +2235,7 @@ impl RebornApp {
         if self.tracker.info.is_none() {
             ui.add_space(28.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Öppna en .xrns, .mid, .xm, .mod, .s3m eller .it — eller skapa en ny Renoise-låt ovan!").size(12.5).color(TXT_MUTED));
+                ui.label(RichText::new("Öppna en .sid (C64), .xrns, .mid, .xm, .mod, .s3m eller .it — eller skapa en ny Renoise-låt ovan!").size(12.5).color(TXT_MUTED));
             });
             return;
         }
@@ -2276,6 +2287,119 @@ impl RebornApp {
             );
         });
 
+        // Dedicated Commodore 64 MOS 6581 SID Monitor & Subtune Player
+        if let Some(meta) = self.tracker.sid_meta.clone() {
+            let cur_sub = self.tracker.shared.sid_current_subsong.load(Ordering::Relaxed);
+            let voices = self
+                .tracker
+                .shared
+                .sid_voices
+                .try_lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+
+            ui.add_space(8.0);
+            Frame::none()
+                .fill(BG_CARD_INNER)
+                .stroke(Stroke::new(1.0_f32, ACC_CYAN))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::same(10.0))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("COMMODORE 64 — MOS 6581 SID").strong().size(12.0).color(ACC_CYAN));
+                            ui.separator();
+                            if !meta.author.is_empty() {
+                                ui.label(RichText::new(format!("Av: {}", meta.author)).size(11.0).color(TXT_MAIN));
+                            }
+                            if !meta.released.is_empty() {
+                                ui.label(RichText::new(format!("({})", meta.released)).size(10.5).color(TXT_MUTED));
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if meta.songs > 1 {
+                                    if ui.small_button(">").clicked() {
+                                        let next = if cur_sub >= meta.songs { 1 } else { cur_sub + 1 };
+                                        self.tracker.sid_select_subsong(next);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("SUBTUNE {cur_sub} / {}", meta.songs))
+                                            .monospace()
+                                            .strong()
+                                            .size(10.5)
+                                            .color(ACC_303_B),
+                                    );
+                                    if ui.small_button("<").clicked() {
+                                        let prev = if cur_sub <= 1 { meta.songs } else { cur_sub - 1 };
+                                        self.tracker.sid_select_subsong(prev);
+                                    }
+                                } else {
+                                    ui.label(RichText::new("SUBTUNE 1 / 1").monospace().size(10.0).color(TXT_MUTED));
+                                }
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        let vcols = [ACC_303_A, ACC_303_B, ACC_808];
+                        ui.columns(3, |cols| {
+                            for (i, v) in voices.iter().enumerate() {
+                                let col = vcols[i];
+                                Frame::none()
+                                    .fill(BG_CARD)
+                                    .stroke(Stroke::new(1.0_f32, if v.gate { col } else { BORDER_SUBTLE }))
+                                    .rounding(Rounding::same(5.0))
+                                    .inner_margin(Margin::same(10.0))
+                                    .show(&mut cols[i], |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.vertical(|ui| {
+                                            ui.horizontal(|ui| {
+                                                let (dr, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+                                                ui.painter().circle_filled(
+                                                    dr.center(),
+                                                    4.0,
+                                                    if v.gate { col } else { TXT_MUTED },
+                                                );
+                                                ui.label(RichText::new(format!("SID VOICE {}", i + 1)).strong().size(10.5).color(col));
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    RichText::new(&v.waveform)
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(10.5)
+                                                        .color(if v.gate { TXT_MAIN } else { TXT_MUTED }),
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(&v.note)
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(20.0)
+                                                        .color(if v.gate { Color32::WHITE } else { TXT_MUTED }),
+                                                );
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(format!("{:6.1} Hz  PW {:2}%", v.freq_hz, v.pw_pct))
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(TXT_MUTED),
+                                                );
+                                            });
+                                        });
+                                    });
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Tips: Du kan även välja \"SID-6581\" som syntmodell på 303 A eller 303 B ovan för eget C64-ljud i sequencer & tracker!")
+                                .size(10.0)
+                                .color(TXT_MUTED),
+                        );
+                    });
+                });
+            return;
+        }
+
         if total_rows == 0 {
             return;
         }
@@ -2285,6 +2409,7 @@ impl RebornApp {
         let mut xrns_remove_smp_ch: Option<usize> = None;
         let mut xrns_clear_ch: Option<usize> = None;
         let mut xrns_mute_ch: Option<usize> = None;
+        let mut xrns_target_change: Option<(usize, crate::xrns::ChannelTarget)> = None;
 
         if !is_xrns && self.tracker.loaded_xmrs_bytes.is_some() {
             ui.add_space(4.0);
@@ -2306,6 +2431,25 @@ impl RebornApp {
                         Err(err) => self.status_text = Some((err, true)),
                     }
                 }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("Link -> ReBorn (303/808/909)").strong().size(10.5).color(INK_DARK))
+                            .fill(ACC_303_A),
+                    )
+                    .on_hover_text("Konvertera modul till editorn och koppla CH01-CH04 direkt till 303 A, 303 B, 808 & 909")
+                    .clicked()
+                {
+                    let sr = self.shared.get_sample_rate();
+                    match self.tracker.convert_loaded_module_to_xrns_editor(sr) {
+                        Ok(_) => {
+                            self.xrns_cursor_row = 0;
+                            self.xrns_cursor_ch = 0;
+                            let link_msg = self.tracker.xrns_toggle_auto_link_reborn();
+                            self.status_text = Some((link_msg, false));
+                        }
+                        Err(err) => self.status_text = Some((err, true)),
+                    }
+                }
             });
         }
 
@@ -2315,6 +2459,7 @@ impl RebornApp {
             let mut append_pat_clicked = false;
             let mut add_ch_clicked = false;
             let mut remove_ch_clicked = false;
+            let mut auto_link_clicked = false;
             let mut tempo_changed: Option<(f32, usize)> = None;
 
             ui.horizontal(|ui| {
@@ -2369,6 +2514,22 @@ impl RebornApp {
                 if ui.add_enabled(vis_ch > 1, egui::Button::new("-Ch").small()).clicked() {
                     remove_ch_clicked = true;
                 }
+                let any_linked = self.tracker.xrns_any_linked();
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if any_linked { "LINKED: REBORN" } else { "Link -> ReBorn" })
+                                .strong()
+                                .size(9.5)
+                                .color(if any_linked { INK_DARK } else { ACC_303_A }),
+                        )
+                        .fill(if any_linked { ACC_303_A } else { BTN_DARK }),
+                    )
+                    .on_hover_text("Koppla CH01-CH04 till 303 A, 303 B, 808 & 909 (klicka igen för att koppla loss)")
+                    .clicked()
+                {
+                    auto_link_clicked = true;
+                }
                 if ui
                     .add(egui::Button::new(RichText::new("Spara .xrns").strong().size(9.5).color(INK_DARK)).fill(ACC_GREEN))
                     .clicked()
@@ -2376,6 +2537,11 @@ impl RebornApp {
                     save_xrns_clicked = true;
                 }
             });
+
+            if auto_link_clicked {
+                let msg = self.tracker.xrns_toggle_auto_link_reborn();
+                self.status_text = Some((msg, false));
+            }
 
             if let Some((bpm, lpb)) = tempo_changed {
                 self.tracker.xrns_set_tempo(bpm, lpb);
@@ -2436,9 +2602,27 @@ impl RebornApp {
                             if is_xrns {
                                 let muted = self.tracker.xrns_channel_muted.get(ch).copied().unwrap_or(false);
                                 let custom_name = self.tracker.xrns_channel_custom.get(ch).and_then(|o| o.as_deref());
+                                let target = self
+                                    .tracker
+                                    .xrns_channel_targets
+                                    .get(ch)
+                                    .copied()
+                                    .unwrap_or(crate::xrns::ChannelTarget::Sample);
+                                let target_col = match target {
+                                    crate::xrns::ChannelTarget::Sample => BTN_DARK,
+                                    crate::xrns::ChannelTarget::Synth1 => ACC_303_A,
+                                    crate::xrns::ChannelTarget::Synth2 => ACC_303_B,
+                                    crate::xrns::ChannelTarget::Drum808 => ACC_808,
+                                    crate::xrns::ChannelTarget::Drum909 => ACC_909,
+                                };
+                                let border_col = if target == crate::xrns::ChannelTarget::Sample {
+                                    BORDER_SUBTLE
+                                } else {
+                                    target_col
+                                };
                                 Frame::none()
                                     .fill(BG_CARD_INNER)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .stroke(Stroke::new(1.0_f32, border_col))
                                     .rounding(Rounding::same(3.0))
                                     .inner_margin(Margin::symmetric(3.0, 2.0))
                                     .show(ui, |ui| {
@@ -2446,8 +2630,27 @@ impl RebornApp {
                                             ui.spacing_mut().item_spacing.y = 1.0;
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                                ui.label(RichText::new(format!("CH{:02}", ch + 1)).monospace().strong().size(9.5).color(if muted { TXT_MUTED } else { ACC_303_B }));
-                                                if ui.add(egui::Button::new(RichText::new("M").size(8.5).color(Color32::WHITE)).fill(if muted { ACC_RED } else { BTN_DARK }).small()).clicked() {
+                                                ui.label(
+                                                    RichText::new(format!("CH{:02}", ch + 1))
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(9.5)
+                                                        .color(if muted {
+                                                            TXT_MUTED
+                                                        } else if target != crate::xrns::ChannelTarget::Sample {
+                                                            target_col
+                                                        } else {
+                                                            ACC_303_B
+                                                        }),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(RichText::new("M").size(8.5).color(Color32::WHITE))
+                                                            .fill(if muted { ACC_RED } else { BTN_DARK })
+                                                            .small(),
+                                                    )
+                                                    .clicked()
+                                                {
                                                     xrns_mute_ch = Some(ch);
                                                 }
                                                 if ui.small_button("C").on_hover_text("Rensa kanal").clicked() {
@@ -2456,14 +2659,41 @@ impl RebornApp {
                                             });
                                             ui.horizontal(|ui| {
                                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                                if ui.small_button("+Ljud").clicked() {
-                                                    xrns_load_ch = Some(ch);
+                                                let tgt_resp = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(target.label())
+                                                                .strong()
+                                                                .size(8.5)
+                                                                .color(if target == crate::xrns::ChannelTarget::Sample {
+                                                                    TXT_MUTED
+                                                                } else {
+                                                                    INK_DARK
+                                                                }),
+                                                        )
+                                                        .fill(target_col)
+                                                        .small(),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Vänsterklick: byt instrument (SMP -> 303 A -> 303 B -> 808 -> 909) | Högerklick: återställ SMP",
+                                                    );
+                                                if tgt_resp.clicked() {
+                                                    xrns_target_change = Some((ch, target.next()));
                                                 }
-                                                if let Some(cn) = custom_name {
-                                                    let short: String = cn.chars().take(5).collect();
-                                                    ui.label(RichText::new(short).size(8.0).color(ACC_CYAN));
-                                                    if ui.small_button("X").clicked() {
-                                                        xrns_remove_smp_ch = Some(ch);
+                                                if tgt_resp.secondary_clicked() {
+                                                    xrns_target_change =
+                                                        Some((ch, crate::xrns::ChannelTarget::Sample));
+                                                }
+                                                if target == crate::xrns::ChannelTarget::Sample {
+                                                    if ui.small_button("+Ljud").clicked() {
+                                                        xrns_load_ch = Some(ch);
+                                                    }
+                                                    if let Some(cn) = custom_name {
+                                                        let short: String = cn.chars().take(5).collect();
+                                                        ui.label(RichText::new(short).size(8.0).color(ACC_CYAN));
+                                                        if ui.small_button("X").clicked() {
+                                                            xrns_remove_smp_ch = Some(ch);
+                                                        }
                                                     }
                                                 }
                                             });
@@ -2493,6 +2723,18 @@ impl RebornApp {
                                 seek_target = Some(idx);
                             }
                             for (ch, cell) in r.cells.iter().enumerate() {
+                                let linked_col = self
+                                    .tracker
+                                    .xrns_channel_targets
+                                    .get(ch)
+                                    .copied()
+                                    .and_then(|t| match t {
+                                        crate::xrns::ChannelTarget::Sample => None,
+                                        crate::xrns::ChannelTarget::Synth1 => Some(ACC_303_A),
+                                        crate::xrns::ChannelTarget::Synth2 => Some(ACC_303_B),
+                                        crate::xrns::ChannelTarget::Drum808 => Some(ACC_808),
+                                        crate::xrns::ChannelTarget::Drum909 => Some(ACC_909),
+                                    });
                                 let c_col = if is_cur {
                                     Color32::WHITE
                                 } else if cell.starts_with("---") {
@@ -2500,7 +2742,7 @@ impl RebornApp {
                                 } else if cell.starts_with("OFF") || cell.starts_with("===") {
                                     ACC_RED
                                 } else {
-                                    ACC_GREEN
+                                    linked_col.unwrap_or(ACC_GREEN)
                                 };
                                 if is_xrns {
                                     let is_cursor = idx == self.xrns_cursor_row && ch == self.xrns_cursor_ch;
@@ -2539,6 +2781,21 @@ impl RebornApp {
         }
         if let Some((idx, ch)) = cell_delete {
             self.tracker.xrns_delete_cell(idx, ch);
+        }
+        if let Some((ch, target)) = xrns_target_change {
+            self.tracker.xrns_set_channel_target(ch, target);
+            self.status_text = Some((
+                format!(
+                    "CH{:02} kopplad till {}",
+                    ch + 1,
+                    if target == crate::xrns::ChannelTarget::Sample {
+                        "Sample (eget ljud)"
+                    } else {
+                        target.label()
+                    }
+                ),
+                false,
+            ));
         }
         if let Some(ch) = xrns_mute_ch {
             self.tracker.xrns_toggle_mute(ch);
@@ -2711,6 +2968,29 @@ impl RebornApp {
             };
             self.tracker
                 .xrns_set_cell_exact(self.xrns_cursor_row, self.xrns_cursor_ch, n_opt, inst);
+            // Audition live on linked ReBorn module when entering notes!
+            if let Some(note) = n_opt {
+                if let Some(&target) = self.tracker.xrns_channel_targets.get(self.xrns_cursor_ch) {
+                    if let Some(unit) = target.unit_index() {
+                        let midi_ch = match unit {
+                            0 => 0,
+                            1 => 1,
+                            _ => 9,
+                        };
+                        if let Ok(mut q) = self.shared.midi_notes.lock() {
+                            if note < 0 {
+                                q.push(crate::audio::MidiEvent::NoteOff { channel: midi_ch });
+                            } else {
+                                q.push(crate::audio::MidiEvent::NoteOn {
+                                    channel: midi_ch,
+                                    note: note.clamp(0, 127) as u8,
+                                    velocity: 100,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
         if advance {
             self.xrns_cursor_row = (self.xrns_cursor_row + self.xrns_edit_step) % total_rows;

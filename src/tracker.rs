@@ -31,8 +31,10 @@ pub struct TrackerInfo {
     pub rows: Vec<TrackerRowView>,
 }
 
+pub type TrackerFrame = (f32, f32, [Option<crate::xrns::ModuleTrigger>; 4]);
+
 pub struct SharedTracker {
-    pub buffer: Mutex<VecDeque<(f32, f32)>>,
+    pub buffer: Mutex<VecDeque<TrackerFrame>>,
     pub playing: AtomicBool,
     pub volume_bits: AtomicU32,
     pub current_timeline_idx: AtomicUsize,
@@ -43,6 +45,9 @@ pub struct SharedTracker {
     pub pos_ms: AtomicUsize,
     pub seek_entry: Mutex<Option<usize>>,
     pub xrns_commands: Mutex<Vec<crate::xrns::XrnsCommand>>,
+    pub sid_subsong_req: Mutex<Option<usize>>,
+    pub sid_current_subsong: AtomicUsize,
+    pub sid_voices: Mutex<[crate::sid_player::SidVoiceView; 3]>,
 }
 
 impl SharedTracker {
@@ -59,6 +64,13 @@ impl SharedTracker {
             pos_ms: AtomicUsize::new(0),
             seek_entry: Mutex::new(None),
             xrns_commands: Mutex::new(Vec::new()),
+            sid_subsong_req: Mutex::new(None),
+            sid_current_subsong: AtomicUsize::new(1),
+            sid_voices: Mutex::new([
+                crate::sid_player::SidVoiceView::default(),
+                crate::sid_player::SidVoiceView::default(),
+                crate::sid_player::SidVoiceView::default(),
+            ]),
         })
     }
 
@@ -70,17 +82,17 @@ impl SharedTracker {
         self.volume_bits.store(v.to_bits(), Ordering::Relaxed);
     }
 
-    pub fn pop_sample(&self) -> (f32, f32) {
+    pub fn pop_sample(&self) -> TrackerFrame {
         if !self.playing.load(Ordering::Relaxed) {
-            return (0.0, 0.0);
+            return (0.0, 0.0, [None; 4]);
         }
         if let Ok(mut buf) = self.buffer.try_lock() {
-            if let Some((l, r)) = buf.pop_front() {
+            if let Some((l, r, trigs)) = buf.pop_front() {
                 let vol = self.volume();
-                return (l * vol, r * vol);
+                return (l * vol, r * vol, trigs);
             }
         }
-        (0.0, 0.0)
+        (0.0, 0.0, [None; 4])
     }
 }
 
@@ -88,9 +100,11 @@ pub struct TrackerController {
     pub shared: Arc<SharedTracker>,
     pub info: Option<TrackerInfo>,
     pub xrns_song: Option<crate::xrns::XrnsSong>,
+    pub sid_meta: Option<crate::sid_player::SidMetadata>,
     pub loaded_xmrs_bytes: Option<Vec<u8>>,
     pub xrns_channel_muted: Vec<bool>,
     pub xrns_channel_custom: Vec<Option<String>>,
+    pub xrns_channel_targets: Vec<crate::xrns::ChannelTarget>,
     stop_signal: Option<Arc<AtomicBool>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -101,9 +115,11 @@ impl TrackerController {
             shared,
             info: None,
             xrns_song: None,
+            sid_meta: None,
             loaded_xmrs_bytes: None,
             xrns_channel_muted: Vec::new(),
             xrns_channel_custom: Vec::new(),
+            xrns_channel_targets: Vec::new(),
             stop_signal: None,
             worker: None,
         }
@@ -111,6 +127,22 @@ impl TrackerController {
 
     pub fn is_xrns(&self) -> bool {
         self.xrns_song.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_sid(&self) -> bool {
+        self.sid_meta.is_some()
+    }
+
+    pub fn sid_select_subsong(&mut self, subsong: usize) {
+        if let Some(meta) = &self.sid_meta {
+            let clamped = subsong.clamp(1, meta.songs);
+            if let Ok(mut req) = self.shared.sid_subsong_req.lock() {
+                *req = Some(clamped);
+            }
+            self.shared.sid_current_subsong.store(clamped, Ordering::Relaxed);
+            self.shared.playing.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn stop_worker(&mut self) {
@@ -135,6 +167,9 @@ impl TrackerController {
 
         if ext == "xrns" {
             return self.load_xrns_file(path, sample_rate);
+        }
+        if ext == "sid" {
+            return self.load_sid_file(path, sample_rate);
         }
         if ext == "mid" || ext == "midi" {
             let (song, info) = crate::midi_file::import_midi_to_xrns(path)?;
@@ -187,6 +222,7 @@ impl TrackerController {
             rows,
         });
         self.xrns_song = None;
+        self.sid_meta = None;
         self.loaded_xmrs_bytes = Some(bytes);
 
         self.shared.current_timeline_idx.store(0, Ordering::Relaxed);
@@ -232,12 +268,12 @@ impl TrackerController {
                     for _ in 0..need {
                         match player.sample(true) {
                             Some((l, r)) => {
-                                chunk.push((l as f32 / 32768.0, r as f32 / 32768.0));
+                                chunk.push((l as f32 / 32768.0, r as f32 / 32768.0, [None; 4]));
                             }
                             None => {
                                 // Loop back to start seamlessly
                                 player.goto_entry(0);
-                                chunk.push((0.0, 0.0));
+                                chunk.push((0.0, 0.0, [None; 4]));
                             }
                         }
                     }
@@ -280,6 +316,120 @@ impl TrackerController {
         ))
     }
 
+    fn load_sid_file(&mut self, path: &Path, sample_rate: u32) -> Result<String, String> {
+        let tune = crate::sid_player::SidTune::from_file(path)?;
+        self.stop_worker();
+
+        let meta = tune.meta.clone();
+        let title = meta.title.clone();
+        let author = meta.author.clone();
+        let songs = meta.songs;
+        let start_song = meta.start_song;
+        let std_label = if meta.is_ntsc { "NTSC 60Hz" } else { "PAL 50Hz" };
+
+        self.xrns_song = None;
+        self.loaded_xmrs_bytes = None;
+        self.sid_meta = Some(meta);
+        self.info = Some(TrackerInfo {
+            title: title.clone(),
+            format: format!("C64 SID 6581 ({std_label})"),
+            num_channels: 3,
+            num_instruments: songs,
+            duration_secs: 0.0,
+            rows: Vec::new(),
+        });
+
+        self.shared.current_timeline_idx.store(0, Ordering::Relaxed);
+        self.shared.current_order.store(0, Ordering::Relaxed);
+        self.shared.current_pattern.store(0, Ordering::Relaxed);
+        self.shared.current_row.store(0, Ordering::Relaxed);
+        self.shared
+            .current_bpm
+            .store(if tune.meta.is_ntsc { 60 } else { 50 }, Ordering::Relaxed);
+        self.shared.pos_ms.store(0, Ordering::Relaxed);
+        self.shared
+            .sid_current_subsong
+            .store(start_song, Ordering::Relaxed);
+        if let Ok(mut req) = self.shared.sid_subsong_req.lock() {
+            *req = None;
+        }
+
+        let stop_sig = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_sig.clone();
+        let shared_clone = self.shared.clone();
+
+        let handle = thread::spawn(move || {
+            let mut player = crate::sid_player::SidPlayer::new(tune, sample_rate);
+            let target_buf_frames = 4096usize;
+            let mut mono_frame = Vec::with_capacity(2048);
+
+            while !stop_clone.load(Ordering::Relaxed) {
+                if let Ok(mut req) = shared_clone.sid_subsong_req.try_lock() {
+                    if let Some(sub) = req.take() {
+                        player.select_subsong(sub);
+                        shared_clone
+                            .sid_current_subsong
+                            .store(player.current_subsong(), Ordering::Relaxed);
+                        if let Ok(mut buf) = shared_clone.buffer.lock() {
+                            buf.clear();
+                        }
+                    }
+                }
+                if let Ok(mut seek) = shared_clone.seek_entry.try_lock() {
+                    if seek.take().is_some() {
+                        let cur = player.current_subsong();
+                        player.select_subsong(cur);
+                        if let Ok(mut buf) = shared_clone.buffer.lock() {
+                            buf.clear();
+                        }
+                    }
+                }
+
+                if !shared_clone.playing.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(12));
+                    continue;
+                }
+
+                let need = {
+                    let buf = shared_clone.buffer.lock().unwrap();
+                    target_buf_frames.saturating_sub(buf.len())
+                };
+
+                if need >= 256 {
+                    player.render_frame(&mut mono_frame);
+                    let views = player.voice_views();
+                    if let Ok(mut vlock) = shared_clone.sid_voices.try_lock() {
+                        *vlock = views;
+                    }
+                    shared_clone
+                        .current_row
+                        .store(player.frame_index() & 0xFF, Ordering::Relaxed);
+                    shared_clone.pos_ms.store(
+                        (player.position_seconds() * 1000.0) as usize,
+                        Ordering::Relaxed,
+                    );
+                    if let Ok(mut buf) = shared_clone.buffer.lock() {
+                        for &s in &mono_frame {
+                            let g = s * 0.9;
+                            buf.push_back((g, g, [None; 4]));
+                        }
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        self.stop_signal = Some(stop_sig);
+        self.worker = Some(handle);
+        self.shared.playing.store(true, Ordering::Relaxed);
+
+        Ok(format!(
+            "Spelar C64 SID \"{title}\" av {} ({songs} subtunes, {std_label})",
+            if author.is_empty() { "okänd" } else { &author }
+        ))
+    }
+
     fn load_xrns_file(&mut self, path: &Path, sample_rate: u32) -> Result<String, String> {
         let (song, info) = crate::xrns::load_xrns(path)?;
         let title = info.title.clone();
@@ -310,10 +460,16 @@ impl TrackerController {
         let bpm = song.bpm.round() as usize;
 
         self.xrns_song = Some(song.clone());
+        self.sid_meta = None;
         self.loaded_xmrs_bytes = None;
         self.info = Some(info);
         self.xrns_channel_muted = vec![false; num_ch];
         self.xrns_channel_custom = vec![None; num_ch];
+        self.xrns_channel_targets = song.channel_targets.clone();
+        if self.xrns_channel_targets.len() < num_ch {
+            self.xrns_channel_targets
+                .resize(num_ch, crate::xrns::ChannelTarget::Sample);
+        }
         if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
             cmds.clear();
         }
@@ -555,6 +711,52 @@ impl TrackerController {
         }
     }
 
+    pub fn xrns_set_channel_target(&mut self, ch: usize, target: crate::xrns::ChannelTarget) {
+        if ch < self.xrns_channel_targets.len() {
+            self.xrns_channel_targets[ch] = target;
+        }
+        if let Some(song) = self.xrns_song.as_mut() {
+            if ch < song.channel_targets.len() {
+                song.channel_targets[ch] = target;
+            }
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::SetChannelTarget { ch, target });
+        }
+    }
+
+    pub fn xrns_any_linked(&self) -> bool {
+        self.xrns_channel_targets
+            .iter()
+            .any(|t| *t != crate::xrns::ChannelTarget::Sample)
+    }
+
+    pub fn xrns_toggle_auto_link_reborn(&mut self) -> String {
+        use crate::xrns::ChannelTarget;
+        let num_ch = self.xrns_channel_targets.len();
+        if self.xrns_any_linked() {
+            for ch in 0..num_ch {
+                self.xrns_set_channel_target(ch, ChannelTarget::Sample);
+            }
+            "Kopplade loss alla kanaler (spelar nu egna samplingar)".to_string()
+        } else {
+            let defaults = [
+                ChannelTarget::Synth1,
+                ChannelTarget::Synth2,
+                ChannelTarget::Drum808,
+                ChannelTarget::Drum909,
+            ];
+            let linked = num_ch.min(defaults.len());
+            for ch in 0..linked {
+                self.xrns_set_channel_target(ch, defaults[ch]);
+            }
+            format!(
+                "Kopplade CH01..CH{:02} till ReBorn-modulerna (303 A, 303 B, 808, 909)!",
+                linked
+            )
+        }
+    }
+
     pub fn xrns_set_tempo(&mut self, bpm: f32, lpb: usize) {
         let bpm = bpm.clamp(30.0, 300.0);
         let lpb = lpb.clamp(1, 32);
@@ -615,11 +817,13 @@ impl TrackerController {
         song.num_tracks += 1;
         song.channel_muted.push(false);
         song.channel_override_instr.push(None);
+        song.channel_targets.push(crate::xrns::ChannelTarget::Sample);
         for line in &mut song.timeline {
             line.cells.push(crate::xrns::XrnsCell::default());
         }
         self.xrns_channel_muted.push(false);
         self.xrns_channel_custom.push(None);
+        self.xrns_channel_targets.push(crate::xrns::ChannelTarget::Sample);
         if let Some(info) = self.info.as_mut() {
             info.num_channels = song.num_tracks;
             for row in &mut info.rows {
@@ -641,11 +845,13 @@ impl TrackerController {
         song.num_tracks -= 1;
         song.channel_muted.pop();
         song.channel_override_instr.pop();
+        song.channel_targets.pop();
         for line in &mut song.timeline {
             line.cells.pop();
         }
         self.xrns_channel_muted.pop();
         self.xrns_channel_custom.pop();
+        self.xrns_channel_targets.pop();
         if let Some(info) = self.info.as_mut() {
             info.num_channels = song.num_tracks;
             for row in &mut info.rows {
@@ -799,6 +1005,7 @@ impl TrackerController {
             timeline,
             channel_muted: vec![false; num_ch],
             channel_override_instr: vec![None; num_ch],
+            channel_targets: vec![crate::xrns::ChannelTarget::Sample; num_ch],
         };
         let info = TrackerInfo {
             title: title.clone(),

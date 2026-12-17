@@ -7,6 +7,7 @@ mod midi;
 mod midi_file;
 mod rbs;
 mod sequencer;
+mod sid_player;
 mod tracker;
 mod vst_host;
 mod wav_export;

@@ -52,6 +52,53 @@ pub struct XrnsLine {
     pub cells: Vec<XrnsCell>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelTarget {
+    Sample,
+    Synth1,  // 303 A (tb303_1)
+    Synth2,  // 303 B (tb303_2)
+    Drum808, // 808 (tr808)
+    Drum909, // 909 (tr909)
+}
+
+impl ChannelTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            ChannelTarget::Sample => "SMP",
+            ChannelTarget::Synth1 => "303 A",
+            ChannelTarget::Synth2 => "303 B",
+            ChannelTarget::Drum808 => "808",
+            ChannelTarget::Drum909 => "909",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ChannelTarget::Sample => ChannelTarget::Synth1,
+            ChannelTarget::Synth1 => ChannelTarget::Synth2,
+            ChannelTarget::Synth2 => ChannelTarget::Drum808,
+            ChannelTarget::Drum808 => ChannelTarget::Drum909,
+            ChannelTarget::Drum909 => ChannelTarget::Sample,
+        }
+    }
+
+    pub fn unit_index(self) -> Option<usize> {
+        match self {
+            ChannelTarget::Sample => None,
+            ChannelTarget::Synth1 => Some(0),
+            ChannelTarget::Synth2 => Some(1),
+            ChannelTarget::Drum808 => Some(2),
+            ChannelTarget::Drum909 => Some(3),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ModuleTrigger {
+    NoteOn { note: u8, velocity: u8 },
+    NoteOff,
+}
+
 #[derive(Clone)]
 pub struct XrnsSong {
     pub bpm: f32,
@@ -61,6 +108,7 @@ pub struct XrnsSong {
     pub timeline: Vec<XrnsLine>,
     pub channel_muted: Vec<bool>,
     pub channel_override_instr: Vec<Option<usize>>,
+    pub channel_targets: Vec<ChannelTarget>,
 }
 
 #[derive(Clone)]
@@ -83,6 +131,10 @@ pub enum XrnsCommand {
     },
     RemoveChannelSample {
         ch: usize,
+    },
+    SetChannelTarget {
+        ch: usize,
+        target: ChannelTarget,
     },
     SetTempo {
         bpm: f32,
@@ -130,6 +182,7 @@ pub struct XrnsPlayer {
     samples_per_line: f64,
     total_samples: u64,
     started: bool,
+    pending_triggers: [Option<ModuleTrigger>; 4],
 }
 
 impl XrnsPlayer {
@@ -147,6 +200,7 @@ impl XrnsPlayer {
             samples_per_line: samples_per_line.max(64.0),
             total_samples: 0,
             started: false,
+            pending_triggers: [None; 4],
         }
     }
 
@@ -247,6 +301,19 @@ impl XrnsPlayer {
                     self.song.channel_override_instr[ch] = None;
                 }
             }
+            XrnsCommand::SetChannelTarget { ch, target } => {
+                if ch < self.song.channel_targets.len() {
+                    let prev = self.song.channel_targets[ch];
+                    self.song.channel_targets[ch] = target;
+                    if target != ChannelTarget::Sample {
+                        if let Some(v) = self.voices.get_mut(ch) {
+                            v.active = false;
+                        }
+                    } else if let Some(u) = prev.unit_index() {
+                        self.pending_triggers[u] = Some(ModuleTrigger::NoteOff);
+                    }
+                }
+            }
             XrnsCommand::SetTempo { bpm, lpb } => {
                 self.song.bpm = bpm.clamp(30.0, 300.0);
                 self.song.lpb = lpb.clamp(1, 32);
@@ -282,6 +349,7 @@ impl XrnsPlayer {
                     self.song.num_tracks += 1;
                     self.song.channel_muted.push(false);
                     self.song.channel_override_instr.push(None);
+                    self.song.channel_targets.push(ChannelTarget::Sample);
                     self.voices.push(XrnsVoice::new());
                     for line in &mut self.song.timeline {
                         line.cells.push(XrnsCell::default());
@@ -293,6 +361,7 @@ impl XrnsPlayer {
                     self.song.num_tracks -= 1;
                     self.song.channel_muted.pop();
                     self.song.channel_override_instr.pop();
+                    self.song.channel_targets.pop();
                     self.voices.pop();
                     for line in &mut self.song.timeline {
                         line.cells.pop();
@@ -313,6 +382,29 @@ impl XrnsPlayer {
             if self.song.channel_muted.get(ch).copied().unwrap_or(false) {
                 continue;
             }
+            let target = self
+                .song
+                .channel_targets
+                .get(ch)
+                .copied()
+                .unwrap_or(ChannelTarget::Sample);
+
+            if let Some(unit_idx) = target.unit_index() {
+                self.voices[ch].active = false;
+                if let Some(note) = cell.note {
+                    if note < 0 {
+                        self.pending_triggers[unit_idx] = Some(ModuleTrigger::NoteOff);
+                    } else {
+                        let vel = (cell.volume.unwrap_or(0.85) * 127.0).clamp(1.0, 127.0) as u8;
+                        self.pending_triggers[unit_idx] = Some(ModuleTrigger::NoteOn {
+                            note: note.clamp(0, 127) as u8,
+                            velocity: vel,
+                        });
+                    }
+                }
+                continue;
+            }
+
             let voice = &mut self.voices[ch];
             if let Some(note) = cell.note {
                 if note < 0 {
@@ -345,10 +437,12 @@ impl XrnsPlayer {
         }
     }
 
-    pub fn next_stereo(&mut self) -> (f32, f32) {
+    pub fn next_stereo(&mut self) -> (f32, f32, [Option<ModuleTrigger>; 4]) {
         if self.song.timeline.is_empty() {
-            return (0.0, 0.0);
+            return (0.0, 0.0, [None; 4]);
         }
+
+        self.pending_triggers = [None; 4];
 
         if !self.started {
             self.started = true;
@@ -430,7 +524,7 @@ impl XrnsPlayer {
             voice.pos += voice.step;
         }
 
-        (mix_l.tanh(), mix_r.tanh())
+        (mix_l.tanh(), mix_r.tanh(), self.pending_triggers)
     }
 }
 
@@ -702,6 +796,7 @@ pub fn load_xrns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
         timeline,
         channel_muted: vec![false; num_tracks],
         channel_override_instr: vec![None; num_tracks],
+        channel_targets: vec![ChannelTarget::Sample; num_tracks],
     };
 
     let info = TrackerInfo {
@@ -1014,6 +1109,7 @@ pub fn new_blank_xrns(bpm: f32, lpb: usize) -> (XrnsSong, TrackerInfo) {
         timeline,
         channel_muted: vec![false; num_tracks],
         channel_override_instr: vec![None; num_tracks],
+        channel_targets: vec![ChannelTarget::Sample; num_tracks],
     };
     let duration_secs = (num_rows as f64) * (60.0 / (bpm as f64 * lpb as f64));
     let info = TrackerInfo {

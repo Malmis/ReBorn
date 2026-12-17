@@ -214,6 +214,46 @@ impl AudioEngine {
         }
     }
 
+    pub fn handle_tracker_triggers(
+        &mut self,
+        triggers: [Option<crate::xrns::ModuleTrigger>; 4],
+    ) {
+        use crate::xrns::ModuleTrigger;
+        // Unit 0: 303 A (Synth 1)
+        if let Some(ev) = triggers[0] {
+            match ev {
+                ModuleTrigger::NoteOn { note, velocity } => {
+                    self.tb303_1.trigger(note as f32, velocity >= 100, false);
+                }
+                ModuleTrigger::NoteOff => self.tb303_1.release(),
+            }
+        }
+        // Unit 1: 303 B (Synth 2)
+        if let Some(ev) = triggers[1] {
+            match ev {
+                ModuleTrigger::NoteOn { note, velocity } => {
+                    self.tb303_2.trigger(note as f32, velocity >= 100, false);
+                }
+                ModuleTrigger::NoteOff => self.tb303_2.release(),
+            }
+        }
+        // Unit 2: 808 (Drum 1)
+        if let Some(ModuleTrigger::NoteOn { note, velocity }) = triggers[2] {
+            let voice = map_tracker_note_to_drum(note);
+            self.tr808.trigger(voice, velocity >= 100);
+        }
+        // Unit 3: 909 (Drum 2)
+        if let Some(ModuleTrigger::NoteOn { note, velocity }) = triggers[3] {
+            let voice = map_tracker_note_to_drum(note);
+            self.tr909.trigger(voice, velocity >= 100);
+        }
+    }
+
+    pub fn release_linked_synths(&mut self) {
+        self.tb303_1.release();
+        self.tb303_2.release();
+    }
+
     pub fn handle_midi_event(&mut self, ev: MidiEvent) {
         match ev {
             MidiEvent::NoteOn {
@@ -635,6 +675,7 @@ pub fn start_audio_stream(
     let mut cached_params = RackParams::default();
     let mut block_l = vec![0.0_f32; 4096];
     let mut block_r = vec![0.0_f32; 4096];
+    let mut tracker_was_playing = false;
 
     let err_fn = |err| eprintln!("Audio stream error: {err}");
 
@@ -663,10 +704,17 @@ pub fn start_audio_stream(
                         }
                     }
                 }
+                let tracker_now_playing = shared_tracker.playing.load(Ordering::Relaxed);
+                if tracker_was_playing && !tracker_now_playing && !cached_params.seq.playing {
+                    engine.release_linked_synths();
+                }
+                tracker_was_playing = tracker_now_playing;
+
                 let frames = (data.len() / channels).min(block_l.len());
                 for i in 0..frames {
+                    let (tl, tr, trigs) = shared_tracker.pop_sample();
+                    engine.handle_tracker_triggers(trigs);
                     let s = engine.process_sample(&cached_params, &shared);
-                    let (tl, tr) = shared_tracker.pop_sample();
                     block_l[i] = s + tl * cached_params.seq.master_volume;
                     block_r[i] = s + tr * cached_params.seq.master_volume;
                 }
@@ -710,10 +758,17 @@ pub fn start_audio_stream(
                         }
                     }
                 }
+                let tracker_now_playing = shared_tracker.playing.load(Ordering::Relaxed);
+                if tracker_was_playing && !tracker_now_playing && !cached_params.seq.playing {
+                    engine.release_linked_synths();
+                }
+                tracker_was_playing = tracker_now_playing;
+
                 let frames = (data.len() / channels).min(block_l.len());
                 for i in 0..frames {
+                    let (tl, tr, trigs) = shared_tracker.pop_sample();
+                    engine.handle_tracker_triggers(trigs);
                     let s = engine.process_sample(&cached_params, &shared);
-                    let (tl, tr) = shared_tracker.pop_sample();
                     block_l[i] = s + tl * cached_params.seq.master_volume;
                     block_r[i] = s + tr * cached_params.seq.master_volume;
                 }
@@ -744,4 +799,21 @@ pub fn start_audio_stream(
         .map_err(|e| format!("Failed to start audio stream: {e}"))?;
 
     Ok(stream)
+}
+
+/// Maps a tracker MIDI note to one of the 8 drum voices (BD, SD, LT, MT, HT, CP, CH, OH).
+/// Recognizes standard General MIDI drum pitches first, and falls back to `note % 8` so any
+/// note written on a drum-linked tracker channel triggers a drum hit.
+fn map_tracker_note_to_drum(note: u8) -> usize {
+    match note {
+        35 | 36 => 0, // BD
+        38 | 40 => 1, // SD
+        41 | 43 => 2, // LT
+        45 | 47 => 3, // MT
+        48 | 50 => 4, // HT
+        39 => 5,      // CP
+        42 | 44 => 6, // CH
+        46 => 7,      // OH
+        _ => (note as usize) % NUM_DRUM_VOICES,
+    }
 }

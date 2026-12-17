@@ -9,6 +9,7 @@ pub enum SynthModel {
     Minimoog,
     Juno106,
     FmDx,
+    Sid6581,
 }
 
 impl Default for SynthModel {
@@ -18,12 +19,13 @@ impl Default for SynthModel {
 }
 
 impl SynthModel {
-    pub const ALL: [SynthModel; 5] = [
+    pub const ALL: [SynthModel; 6] = [
         SynthModel::Tb303,
         SynthModel::Sh101,
         SynthModel::Minimoog,
         SynthModel::Juno106,
         SynthModel::FmDx,
+        SynthModel::Sid6581,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -33,6 +35,7 @@ impl SynthModel {
             SynthModel::Minimoog => "MINIMOOG",
             SynthModel::Juno106 => "JUNO-106",
             SynthModel::FmDx => "FM-DX",
+            SynthModel::Sid6581 => "SID-6581",
         }
     }
 }
@@ -263,6 +266,31 @@ impl Tb303 {
                     * (1.0 + params.resonance * 1.2);
                 let modulator = (self.phase2 * 2.0 * PI).sin() * mod_index;
                 (self.phase * 2.0 * PI + modulator).sin() * 1.15
+            }
+            // MOS 6581 SID (Commodore 64): PWM Pulse & gritty 8-bit Saw + Ring-Mod harmonic
+            SynthModel::Sid6581 => {
+                // Carrier + ring-modulator oscillator (5th above for classic C64 grit)
+                self.phase2 = (self.phase2 + (freq * 1.5) * dt) % 1.0;
+                let pw = (0.12
+                    + 0.36 * (0.5 + 0.5 * (self.lfo_phase * 2.0 * PI).sin())
+                    + self.filt_env * params.env_mod * 0.28)
+                    .clamp(0.08, 0.92);
+                let raw = match params.waveform {
+                    Waveform::Square => {
+                        let pulse = if self.phase < pw { 0.9 } else { -0.9 };
+                        let ring = if self.phase2 < 0.5 { 1.0 } else { -1.0 };
+                        let ring_mix = if self.accent_active { params.accent * 0.35 } else { 0.08 };
+                        pulse * (1.0 - ring_mix) + (pulse * ring) * ring_mix
+                    }
+                    Waveform::Saw => {
+                        let saw = 2.0 * self.phase - 1.0;
+                        let tri = 1.0 - 4.0 * (self.phase2 - 0.5).abs();
+                        let ring_mix = if self.accent_active { params.accent * 0.4 } else { 0.15 };
+                        saw * (1.0 - ring_mix) + (saw * tri) * ring_mix
+                    }
+                };
+                // Subtle 8-bit SID DAC quantization character
+                (raw * 36.0).round() / 36.0
             }
         };
 

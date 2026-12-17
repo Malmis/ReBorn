@@ -14,7 +14,7 @@ En native desktop-synthesizer, trummaskin och tracker i **Rust**, inspirerad av 
   - **`EDIT`**: Rymlig redigerare för den valda maskinen med stora bågrattar + 5×16-matris (Note, Up, Down, Accent, Slide) för syntar eller 8 rattar + 9×16-matris för trummaskiner.
   - **`TRACKER`**: Färgkodad 4-kanals tracker med färgpunkter för 808/909, QWERTY- och MIDI-keyboardinmatning samt egen WAV/FLAC-sampler per kanal.
   - **`SONG`**: 4-spårs horisontellt arrangemangsnät med klickbara färgkodade pattern-block per takt.
-  - **`MODULES`**: Inbyggd **Renoise (`.xrns`)**-editor och modulspelare för `.mid`, `.xm`, `.mod`, `.s3m`, `.it`, `.sid` och `.dw`.
+  - **`MODULES`**: Inbyggd **Renoise (`.xrns`)**-editor, **Commodore 64 `.sid` (PSID/RSID)**-spelare (äkta `mos6510` CPU + `mos6581` SID-chip med subtunes och live 3-rösters monitor) samt modulspelare för `.mid`, `.xm`, `.mod`, `.s3m`, `.it` och `.dw`. Varje kanal (`CH01–CH16`) kan även **kopplas direkt till ReBorn-modulerna (`303 A`, `303 B`, `808`, `909`)** (antingen per kanal via `SMP`/`303 A`/`303 B`/`808`/`909`-knappen eller med ett klick på **`Link -> ReBorn`**) så att dina synt- och trummoduler används som live-instrument i trackerlåten med alla rattar och effekter!
 - **PATTERNS-kolumn (mitten-höger)**: 4 staplade `A1–B4`-matriser för snabb växling, plus **`GENERATE`** (slumpgenerator för acid-bas & trumkomp), **`IMPORT MIDI`**, **`COPY`**, **`PASTE`** och **`CLEAR`**.
 - **FX & MASTER-kolumn (längst till höger)**: `DELAY`, `DIST`, `PCF`, `COMP` (med grön GR-mätare), `REVERB`, `MOD FX`, `VST2` samt `MASTER` med 4-kanals + L/R VU-mätare.
 
@@ -25,6 +25,7 @@ En native desktop-synthesizer, trummaskin och tracker i **Rust**, inspirerad av 
   - **MINIMOOG**: 3 fetstämda oscillatorer + varm mättnad
   - **JUNO-106**: Klassiska house/techno-ackordstabs + chorus-shimmer
   - **FM-DX**: 2-operatörs FM-syntes för rave-bas och metalliska klockor
+  - **SID-6581**: Commodore 64 SID-klang (PWM-puls, rå 8-bitars sågtand & ringmodulation)
 - **2× Trummaskins-platser (standard: `TR-808` + `TR-909`)** — byt fritt direkt på modulen mellan:
   - **TR-808**, **TR-909**, **TR-606** (Drumatix), **TR-707** (inkl. cowbell) och **CR-78** (vintage analog rytmbox)
 

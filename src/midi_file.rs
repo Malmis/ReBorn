@@ -511,6 +511,7 @@ pub fn import_midi_to_xrns(
         timeline,
         channel_muted: vec![false; num_ch],
         channel_override_instr: vec![None; num_ch],
+        channel_targets: vec![crate::xrns::ChannelTarget::Sample; num_ch],
     };
     let info = crate::tracker::TrackerInfo {
         title,

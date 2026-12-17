@@ -160,29 +160,38 @@ pub fn readout_box(ui: &mut Ui, caption: &str, value_text: &str, width: f32) {
 
 /// Compact vertical meter bar used in the Master card
 pub fn mini_vu_bar(ui: &mut Ui, level: f32, height: f32, color: Color32, label: &str) {
-    ui.vertical_centered(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, height), Sense::hover());
-        if ui.is_rect_visible(rect) {
-            let p = ui.painter();
-            p.rect_filled(rect, Rounding::same(2.0), Color32::from_rgb(14, 16, 22));
-            let fill_h = (level.clamp(0.0, 1.0) * (rect.height() - 2.0)).max(0.0);
-            if fill_h > 1.0 {
-                let fill_rect = Rect::from_min_max(
-                    Pos2::new(rect.left() + 2.0, rect.bottom() - 1.0 - fill_h),
-                    Pos2::new(rect.right() - 2.0, rect.bottom() - 1.0),
-                );
-                p.rect_filled(fill_rect, Rounding::same(1.5), color);
-            }
+    let label_h = if label.is_empty() { 0.0 } else { 14.0 };
+    let (total_rect, _) = ui.allocate_exact_size(Vec2::new(16.0, height + label_h), Sense::hover());
+    if ui.is_rect_visible(total_rect) {
+        let p = ui.painter();
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(total_rect.left() + 1.0, total_rect.top()),
+            Vec2::new(14.0, height),
+        );
+        p.rect_filled(bar_rect, Rounding::same(2.0), Color32::from_rgb(14, 16, 22));
+        p.rect_stroke(
+            bar_rect,
+            Rounding::same(2.0),
+            Stroke::new(0.8_f32, Color32::from_rgb(32, 37, 48)),
+        );
+        let fill_h = (level.clamp(0.0, 1.0) * (bar_rect.height() - 2.0)).max(0.0);
+        if fill_h > 1.0 {
+            let fill_rect = Rect::from_min_max(
+                Pos2::new(bar_rect.left() + 2.0, bar_rect.bottom() - 1.0 - fill_h),
+                Pos2::new(bar_rect.right() - 2.0, bar_rect.bottom() - 1.0),
+            );
+            p.rect_filled(fill_rect, Rounding::same(1.5), color);
         }
         if !label.is_empty() {
-            ui.label(
-                eframe::egui::RichText::new(label)
-                    .size(8.5)
-                    .strong()
-                    .color(color),
+            p.text(
+                Pos2::new(total_rect.center().x, bar_rect.bottom() + 3.0),
+                Align2::CENTER_TOP,
+                label,
+                FontId::proportional(8.5),
+                color,
             );
         }
-    });
+    }
 }
 
 fn draw_arc(
