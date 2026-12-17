@@ -126,14 +126,24 @@ impl TrackerController {
     }
 
     pub fn load_file(&mut self, path: &Path, sample_rate: u32) -> Result<String, String> {
-        let is_xrns = path
+        let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("xrns"))
-            .unwrap_or(false);
+            .unwrap_or("")
+            .to_ascii_lowercase();
 
-        if is_xrns {
+        if ext == "xrns" {
             return self.load_xrns_file(path, sample_rate);
+        }
+        if ext == "mid" || ext == "midi" {
+            let (song, info) = crate::midi_file::import_midi_to_xrns(path)?;
+            let title = info.title.clone();
+            let num_ch = info.num_channels;
+            let bpm = song.bpm;
+            self.start_xrns_session(song, info, sample_rate, true);
+            return Ok(format!(
+                "Öppnade MIDI \"{title}\" i Trackern ({num_ch} kanaler, {bpm:.0} BPM)"
+            ));
         }
 
         let bytes = fs::read(path).map_err(|e| format!("Kunde inte läsa modulfilen: {e}"))?;

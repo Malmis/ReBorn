@@ -204,13 +204,17 @@ impl RebornApp {
                 return;
             }
             if matches!(ext.as_str(), "mid" | "midi") {
-                match import_midi(&path) {
-                    Ok((p, msg)) => {
-                        self.params = p;
-                        self.current_file = None;
-                        self.status_text = Some((msg, false));
+                if self.view_mode == ViewMode::Tracker {
+                    self.load_tracker_path(&path);
+                } else {
+                    match import_midi(&path) {
+                        Ok((p, msg)) => {
+                            self.params = p;
+                            self.current_file = None;
+                            self.status_text = Some((msg, false));
+                        }
+                        Err(err) => self.status_text = Some((err, true)),
                     }
-                    Err(err) => self.status_text = Some((err, true)),
                 }
                 return;
             }
@@ -234,11 +238,12 @@ impl RebornApp {
 
     fn handle_open_tracker_module(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Öppna Renoise / Tracker-modul (.xrns / .xm / .mod / .s3m / .it)")
+            .set_title("Öppna Renoise / Tracker / MIDI (.xrns / .mid / .xm / .mod / .s3m / .it)")
             .add_filter(
-                "Renoise & Tracker-moduler",
-                &["xrns", "xm", "mod", "s3m", "it", "sid", "dw"],
+                "Renoise, Tracker & MIDI",
+                &["xrns", "mid", "midi", "xm", "mod", "s3m", "it", "sid", "dw"],
             )
+            .add_filter("MIDI-filer (.mid)", &["mid", "midi"])
             .pick_file()
         {
             self.load_tracker_path(&path);
@@ -427,7 +432,7 @@ impl RebornApp {
 
                     ui.separator();
                     if ui
-                        .button("Öppna .xrns / .xm / .mod / .it")
+                        .button("Öppna .xrns / .mid / .xm / .mod / .it")
                         .clicked()
                     {
                         self.handle_open_tracker_module();
@@ -855,23 +860,23 @@ impl RebornApp {
                 );
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Stöder .xrns (Renoise), .xm (FastTracker 2), .mod (Amiga ProTracker), .s3m (ScreamTracker 3), .it (Impulse Tracker), .sid (C64) & .dw")
+                    RichText::new("Stöder .xrns (Renoise), .mid (MIDI), .xm (FastTracker 2), .mod (Amiga ProTracker), .s3m (ScreamTracker 3), .it (Impulse Tracker), .sid (C64) & .dw")
                         .size(12.0)
                         .color(Color32::from_rgb(135, 150, 168)),
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.add_space((ui.available_width() - 440.0).max(0.0) * 0.5);
+                    ui.add_space((ui.available_width() - 460.0).max(0.0) * 0.5);
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Öppna .xrns / .xm / .mod / .s3m / .it")
+                                RichText::new("Öppna .xrns / .mid / .xm / .mod / .it")
                                     .strong()
                                     .size(12.5)
                                     .color(Color32::WHITE),
                             )
                             .fill(HEADER_BLUE)
-                            .min_size(Vec2::new(240.0, 34.0)),
+                            .min_size(Vec2::new(260.0, 34.0)),
                         )
                         .clicked()
                     {

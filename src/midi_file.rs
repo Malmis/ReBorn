@@ -253,3 +253,273 @@ pub fn import_midi(path: &Path) -> Result<(RackParams, String), String> {
         format!("Importerade MIDI \"{title}\" ({bpm:.0} BPM)"),
     ))
 }
+
+fn read_vlq(data: &[u8], pos: &mut usize) -> u32 {
+    let mut val = 0u32;
+    for _ in 0..4 {
+        if *pos >= data.len() {
+            break;
+        }
+        let b = data[*pos];
+        *pos += 1;
+        val = (val << 7) | ((b & 0x7F) as u32);
+        if (b & 0x80) == 0 {
+            break;
+        }
+    }
+    val
+}
+
+/// Import a Standard MIDI File (.mid) with full multi-channel tick timing into the editable Tracker (`XrnsSong`).
+pub fn import_midi_to_xrns(
+    path: &Path,
+) -> Result<(crate::xrns::XrnsSong, crate::tracker::TrackerInfo), String> {
+    let bytes = fs::read(path).map_err(|e| format!("Kunde inte läsa MIDI-fil: {e}"))?;
+    if bytes.len() < 14 || &bytes[0..4] != b"MThd" {
+        return Err("Ogiltig Standard MIDI-fil (saknar MThd)".to_string());
+    }
+
+    let ppq = u16::from_be_bytes([bytes[12], bytes[13]]).max(24) as u32;
+    let step_ticks = (ppq / 4).max(1); // 16th-note resolution (LPB = 4)
+
+    let mut bpm = 125.0_f32;
+    let mut raw_events: Vec<(usize, usize, i32, f32)> = Vec::new(); // (row, ch, note_or_off, vol)
+    let mut used_channels = [false; 16];
+
+    let mut pos = 14usize;
+    while pos + 8 <= bytes.len() {
+        let tag = &bytes[pos..pos + 4];
+        let len = u32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        let end = (pos + len).min(bytes.len());
+        let chunk = &bytes[pos..end];
+
+        if tag == b"MTrk" {
+            let mut i = 0usize;
+            let mut abs_tick = 0u64;
+            let mut running_status = 0u8;
+
+            while i < chunk.len() {
+                let delta = read_vlq(chunk, &mut i) as u64;
+                abs_tick += delta;
+                if i >= chunk.len() {
+                    break;
+                }
+
+                let mut status = chunk[i];
+                if status < 0x80 {
+                    status = running_status;
+                } else {
+                    i += 1;
+                    if status < 0xF0 {
+                        running_status = status;
+                    }
+                }
+
+                if status == 0xFF {
+                    if i >= chunk.len() {
+                        break;
+                    }
+                    let meta_type = chunk[i];
+                    i += 1;
+                    let mlen = read_vlq(chunk, &mut i) as usize;
+                    if meta_type == 0x51 && mlen == 3 && i + 3 <= chunk.len() {
+                        let us = ((chunk[i] as u32) << 16)
+                            | ((chunk[i + 1] as u32) << 8)
+                            | (chunk[i + 2] as u32);
+                        if us > 0 {
+                            bpm = (60_000_000.0 / us as f32).clamp(40.0, 260.0);
+                        }
+                    }
+                    i = (i + mlen).min(chunk.len());
+                } else if status == 0xF0 || status == 0xF7 {
+                    let slen = read_vlq(chunk, &mut i) as usize;
+                    i = (i + slen).min(chunk.len());
+                } else {
+                    let kind = status & 0xF0;
+                    let ch = (status & 0x0F) as usize;
+                    match kind {
+                        0x80 | 0x90 => {
+                            if i + 2 > chunk.len() {
+                                break;
+                            }
+                            let note = (chunk[i] & 0x7F) as i32;
+                            let vel = chunk[i + 1] & 0x7F;
+                            i += 2;
+                            let row = (abs_tick / step_ticks as u64) as usize;
+                            if row < 16_384 {
+                                used_channels[ch] = true;
+                                if kind == 0x90 && vel > 0 {
+                                    raw_events.push((row, ch, note, (vel as f32 / 127.0).clamp(0.1, 1.0)));
+                                } else {
+                                    raw_events.push((row, ch, -1, 0.0));
+                                }
+                            }
+                        }
+                        0xA0 | 0xB0 | 0xE0 => {
+                            i = (i + 2).min(chunk.len());
+                        }
+                        0xC0 | 0xD0 => {
+                            i = (i + 1).min(chunk.len());
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+
+    // Compact active MIDI channels into tracker columns 0..num_ch
+    let active_chs: Vec<usize> = (0..16).filter(|&c| used_channels[c]).collect();
+    let num_ch = active_chs.len().clamp(1, 16);
+    let max_row = raw_events.iter().map(|e| e.0).max().unwrap_or(63);
+    // Round up to multiple of 64 rows
+    let total_rows = ((max_row / 64) + 1) * 64;
+
+    // Build 3 starter samples (00: Saw Lead C-4, 01: Warm Sub Bass C-4, 02: Drum Hit)
+    let sr = 44_100.0_f32;
+    let mut lead_pcm = Vec::with_capacity(22_000);
+    for idx in 0..22_000 {
+        let t = idx as f32 / sr;
+        let ph = (t * 261.63) % 1.0;
+        let env = (-t * 5.0).exp();
+        lead_pcm.push((2.0 * ph - 1.0) * env * 0.65);
+    }
+    let mut bass_pcm = Vec::with_capacity(22_000);
+    for idx in 0..22_000 {
+        let t = idx as f32 / sr;
+        let ph = (t * 261.63) % 1.0;
+        let sq = if ph < 0.5 { 0.7 } else { -0.7 };
+        let env = (-t * 4.5).exp();
+        bass_pcm.push(sq * env * 0.65);
+    }
+    let mut drum_pcm = Vec::with_capacity(12_000);
+    let mut ph = 0.0_f32;
+    for idx in 0..12_000 {
+        let t = idx as f32 / sr;
+        ph += (52.0 + 165.0 * (-t * 36.0).exp()) / sr;
+        drum_pcm.push(((ph * std::f32::consts::TAU).sin() * 1.6).tanh() * (-t * 8.0).exp());
+    }
+
+    let samples = vec![
+        Some(crate::xrns::XrnsSample {
+            data: lead_pcm,
+            channels: 1,
+            sample_rate: sr,
+            base_note: 60.0, // MIDI middle C = 60
+            volume: 0.9,
+            loop_start: None,
+            loop_end: None,
+        }),
+        Some(crate::xrns::XrnsSample {
+            data: bass_pcm,
+            channels: 1,
+            sample_rate: sr,
+            base_note: 60.0,
+            volume: 0.9,
+            loop_start: None,
+            loop_end: None,
+        }),
+        Some(crate::xrns::XrnsSample {
+            data: drum_pcm,
+            channels: 1,
+            sample_rate: sr,
+            base_note: 36.0,
+            volume: 1.0,
+            loop_start: None,
+            loop_end: None,
+        }),
+    ];
+
+    let mut timeline = Vec::with_capacity(total_rows);
+    let mut view_rows = Vec::with_capacity(total_rows);
+    for r in 0..total_rows {
+        timeline.push(crate::xrns::XrnsLine {
+            order_idx: r / 64,
+            pattern_idx: r / 64,
+            row_idx: r % 64,
+            cells: vec![crate::xrns::XrnsCell::default(); num_ch],
+        });
+        view_rows.push(crate::tracker::TrackerRowView {
+            order_idx: r / 64,
+            pattern_idx: r / 64,
+            row_idx: r % 64,
+            cells: vec!["--- .. ..".to_string(); num_ch],
+        });
+    }
+
+    for (row, midi_ch, note, vol) in raw_events {
+        let Some(col) = active_chs.iter().position(|&c| c == midi_ch) else {
+            continue;
+        };
+        if row >= total_rows || col >= num_ch {
+            continue;
+        }
+        if note < 0 {
+            if timeline[row].cells[col].note.is_none() {
+                timeline[row].cells[col] = crate::xrns::XrnsCell {
+                    note: Some(-1),
+                    instrument: None,
+                    volume: None,
+                    display: "OFF .. ..".to_string(),
+                };
+                view_rows[row].cells[col] = "OFF .. ..".to_string();
+            }
+        } else {
+            let inst = if midi_ch == 9 {
+                2
+            } else if note < 48 {
+                1
+            } else {
+                0
+            };
+            let disp = format!(
+                "{} {:02X} {:02X}",
+                crate::xrns::format_xrns_note_str(note),
+                inst,
+                (vol * 127.0).round() as u8
+            );
+            timeline[row].cells[col] = crate::xrns::XrnsCell {
+                note: Some(note),
+                instrument: Some(inst),
+                volume: Some(vol),
+                display: disp.clone(),
+            };
+            view_rows[row].cells[col] = disp;
+        }
+    }
+
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("MIDI Song")
+        .to_string();
+    let lpb = 4usize;
+    let duration_secs = (total_rows as f64) * (60.0 / (bpm as f64 * lpb as f64));
+
+    let song = crate::xrns::XrnsSong {
+        bpm,
+        lpb,
+        num_tracks: num_ch,
+        samples,
+        timeline,
+        channel_muted: vec![false; num_ch],
+        channel_override_instr: vec![None; num_ch],
+    };
+    let info = crate::tracker::TrackerInfo {
+        title,
+        format: "MIDI -> XRNS (Redigerbar)".to_string(),
+        num_channels: num_ch,
+        num_instruments: 3,
+        duration_secs,
+        rows: view_rows,
+    };
+
+    Ok((song, info))
+}
