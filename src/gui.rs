@@ -91,6 +91,8 @@ pub struct RebornApp {
     browser_preview_sample: Option<crate::dsp::sampler::ChannelSample>,
     visualizer: crate::visualizer::VisualizerState,
     tracker_scope_mode: crate::visualizer::MiniScopeMode,
+    xrns_fx_cmd: u8,
+    xrns_fx_param: u8,
 }
 
 impl RebornApp {
@@ -140,6 +142,8 @@ impl RebornApp {
             browser_preview_sample: None,
             visualizer: crate::visualizer::VisualizerState::default(),
             tracker_scope_mode: crate::visualizer::MiniScopeMode::Wave,
+            xrns_fx_cmd: 0x0,
+            xrns_fx_param: 0x37,
         }
     }
 
@@ -2366,7 +2370,13 @@ impl RebornApp {
                         ACC_303_A,
                         self.tracker_scope_mode,
                     );
-                    ui.label(RichText::new(format!("303 A  {}", PATTERN_NAMES[unit_pats[0]])).strong().size(10.5).color(ACC_303_A));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new(format!("303 A {}", PATTERN_NAMES[unit_pats[0]])).strong().size(10.0).color(ACC_303_A));
+                        mini_fx_toggle(ui, "D", &mut self.params.tb303_1.dist_send, ACC_303_A, "Distortion");
+                        mini_fx_toggle(ui, "P", &mut self.params.tb303_1.pcf_send, ACC_303_A, "PCF Filter");
+                        mini_fx_toggle(ui, "E", &mut self.params.tb303_1.delay_send, ACC_303_A, "Delay");
+                    });
                     ui.label(RichText::new("NOTE   U  D  A  S").monospace().size(9.0).color(TXT_MUTED));
                 });
                 ui.vertical(|ui| {
@@ -2378,7 +2388,13 @@ impl RebornApp {
                         ACC_303_B,
                         self.tracker_scope_mode,
                     );
-                    ui.label(RichText::new(format!("303 B  {}", PATTERN_NAMES[unit_pats[1]])).strong().size(10.5).color(ACC_303_B));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new(format!("303 B {}", PATTERN_NAMES[unit_pats[1]])).strong().size(10.0).color(ACC_303_B));
+                        mini_fx_toggle(ui, "D", &mut self.params.tb303_2.dist_send, ACC_303_B, "Distortion");
+                        mini_fx_toggle(ui, "P", &mut self.params.tb303_2.pcf_send, ACC_303_B, "PCF Filter");
+                        mini_fx_toggle(ui, "E", &mut self.params.tb303_2.delay_send, ACC_303_B, "Delay");
+                    });
                     ui.label(RichText::new("NOTE   U  D  A  S").monospace().size(9.0).color(TXT_MUTED));
                 });
                 ui.vertical(|ui| {
@@ -2390,7 +2406,13 @@ impl RebornApp {
                         ACC_808,
                         self.tracker_scope_mode,
                     );
-                    ui.label(RichText::new(format!("808  {}", PATTERN_NAMES[unit_pats[2]])).strong().size(10.5).color(ACC_808));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new(format!("808 {}", PATTERN_NAMES[unit_pats[2]])).strong().size(10.0).color(ACC_808));
+                        mini_fx_toggle(ui, "DIST", &mut self.params.tr808.dist_send, ACC_808, "Distortion");
+                        mini_fx_toggle(ui, "PCF", &mut self.params.tr808.pcf_send, ACC_808, "PCF Filter");
+                        mini_fx_toggle(ui, "DLY", &mut self.params.tr808.delay_send, ACC_808, "Delay");
+                    });
                     ui.label(RichText::new("BD SD LT MT HT CP CH OH").monospace().size(9.0).color(TXT_MUTED));
                 });
                 ui.vertical(|ui| {
@@ -2402,7 +2424,13 @@ impl RebornApp {
                         ACC_909,
                         self.tracker_scope_mode,
                     );
-                    ui.label(RichText::new(format!("909  {}", PATTERN_NAMES[unit_pats[3]])).strong().size(10.5).color(ACC_909));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.label(RichText::new(format!("909 {}", PATTERN_NAMES[unit_pats[3]])).strong().size(10.0).color(ACC_909));
+                        mini_fx_toggle(ui, "DIST", &mut self.params.tr909.dist_send, ACC_909, "Distortion");
+                        mini_fx_toggle(ui, "PCF", &mut self.params.tr909.pcf_send, ACC_909, "PCF Filter");
+                        mini_fx_toggle(ui, "DLY", &mut self.params.tr909.delay_send, ACC_909, "Delay");
+                    });
                     ui.label(RichText::new("BD SD LT MT HT CP CH OH").monospace().size(9.0).color(TXT_MUTED));
                 });
                 ui.end_row();
@@ -3030,6 +3058,71 @@ impl RebornApp {
                 self.status_text = Some((msg, false));
             }
 
+            // Tracker FX editor bar (0xy Arp, 1xx Slide Up, 2xx Slide Down, 4xy Vibrato, Axy Fade, Cxx Vol, E0x Retrig)
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("FX:").strong().size(9.5).color(ACC_CYAN));
+                let presets: [(&str, u8, u8); 8] = [
+                    ("037 Arp-m", 0x0, 0x37),
+                    ("047 Arp-M", 0x0, 0x47),
+                    ("106 Up", 0x1, 0x06),
+                    ("206 Dn", 0x2, 0x06),
+                    ("454 Vib", 0x4, 0x54),
+                    ("A06 Fade", 0xA, 0x06),
+                    ("E02 Retrig", 0xE, 0x02),
+                    ("C20 Vol", 0xC, 0x20),
+                ];
+                for (lbl, c, p) in presets {
+                    let sel = self.xrns_fx_cmd == c && self.xrns_fx_param == p;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .monospace()
+                                    .size(8.5)
+                                    .color(if sel { INK_DARK } else { TXT_MAIN }),
+                            )
+                            .fill(if sel { ACC_CYAN } else { BTN_DARK })
+                            .small(),
+                        )
+                        .clicked()
+                    {
+                        self.xrns_fx_cmd = c;
+                        self.xrns_fx_param = p;
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Cmd:").size(8.5).color(TXT_MUTED));
+                ui.add(egui::DragValue::new(&mut self.xrns_fx_cmd).range(0..=15).hexadecimal(1, false, true));
+                ui.label(RichText::new("Par:").size(8.5).color(TXT_MUTED));
+                ui.add(egui::DragValue::new(&mut self.xrns_fx_param).range(0..=255).hexadecimal(2, false, true));
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("Sätt {:X}{:02X} (F)", self.xrns_fx_cmd, self.xrns_fx_param))
+                                .strong()
+                                .size(9.0)
+                                .color(INK_DARK),
+                        )
+                        .fill(ACC_303_B)
+                        .small(),
+                    )
+                    .on_hover_text("Lägg till vald tracker-effekt på markerad rad/kanal (eller tryck F i EDIT: ON)")
+                    .clicked()
+                {
+                    let r = self.xrns_cursor_row.min(total_rows.saturating_sub(1));
+                    let c = self.xrns_cursor_ch.min(vis_ch.saturating_sub(1));
+                    self.tracker
+                        .xrns_set_cell_fx(r, c, Some((self.xrns_fx_cmd, self.xrns_fx_param)));
+                }
+                if ui.small_button("Rensa FX").clicked() {
+                    let r = self.xrns_cursor_row.min(total_rows.saturating_sub(1));
+                    let c = self.xrns_cursor_ch.min(vis_ch.saturating_sub(1));
+                    self.tracker.xrns_set_cell_fx(r, c, None);
+                }
+            });
+
             if let Some((bpm, lpb)) = tempo_changed {
                 self.tracker.xrns_set_tempo(bpm, lpb);
             }
@@ -3558,9 +3651,14 @@ impl RebornApp {
         self.xrns_cursor_ch = self.xrns_cursor_ch.min(num_ch - 1);
 
         let mut note_to_write: Option<Option<i32>> = None;
+        let mut apply_fx = false;
         let mut advance = false;
 
         ctx.input(|i| {
+            if i.key_pressed(Key::F) {
+                apply_fx = true;
+                advance = true;
+            }
             if i.key_pressed(Key::ArrowUp) {
                 self.xrns_cursor_row = (self.xrns_cursor_row + total_rows - 1) % total_rows;
             }
@@ -3607,6 +3705,13 @@ impl RebornApp {
             }
         });
 
+        if apply_fx {
+            self.tracker.xrns_set_cell_fx(
+                self.xrns_cursor_row,
+                self.xrns_cursor_ch,
+                Some((self.xrns_fx_cmd, self.xrns_fx_param)),
+            );
+        }
         if let Some(n_opt) = note_to_write {
             let inst = if n_opt.map(|n| n >= 0).unwrap_or(false) {
                 Some(self.xrns_selected_inst)
@@ -3648,6 +3753,25 @@ impl RebornApp {
 // ============================================================================
 // UI HELPERS & TOP 4 CHANNEL CARDS
 // ============================================================================
+
+fn mini_fx_toggle(ui: &mut Ui, label: &str, active: &mut bool, col: Color32, tip: &str) {
+    let resp = ui
+        .add(
+            egui::Button::new(
+                RichText::new(label)
+                    .strong()
+                    .size(8.0)
+                    .color(if *active { INK_DARK } else { TXT_MUTED }),
+            )
+            .fill(if *active { col } else { BTN_DARK })
+            .rounding(Rounding::same(3.0))
+            .small(),
+        )
+        .on_hover_text(tip);
+    if resp.clicked() {
+        *active = !*active;
+    }
+}
 
 fn dark_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     Frame::none()

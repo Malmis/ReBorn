@@ -30,6 +30,7 @@ pub struct XrnsCell {
     pub note: Option<i32>, // Some(0..119) = note, Some(-1) = OFF, None = empty
     pub instrument: Option<usize>,
     pub volume: Option<f32>, // 0.0 .. 1.0
+    pub fx: Option<(u8, u8)>, // (cmd 0x0..0xF, param 0x00..0xFF)
     pub display: String,
 }
 
@@ -39,8 +40,29 @@ impl Default for XrnsCell {
             note: None,
             instrument: None,
             volume: None,
-            display: "--- -- ..".to_string(),
+            fx: None,
+            display: "--- -- ...".to_string(),
         }
+    }
+}
+
+pub fn format_xrns_cell_display(
+    note: Option<i32>,
+    instr: Option<usize>,
+    fx: Option<(u8, u8)>,
+) -> String {
+    let fx_str = match fx {
+        Some((cmd, param)) => format!("{:X}{:02X}", cmd & 0xF, param),
+        None => "...".to_string(),
+    };
+    match note {
+        None => format!("--- -- {fx_str}"),
+        Some(n) if n < 0 => format!("OFF -- {fx_str}"),
+        Some(n) => format!(
+            "{} {:02X} {fx_str}",
+            format_xrns_note_str(n),
+            instr.unwrap_or(0)
+        ),
     }
 }
 
@@ -119,6 +141,11 @@ pub enum XrnsCommand {
         note: Option<i32>,
         instrument: Option<usize>,
     },
+    SetCellFx {
+        timeline_idx: usize,
+        ch: usize,
+        fx: Option<(u8, u8)>,
+    },
     ClearChannel {
         ch: usize,
     },
@@ -152,10 +179,14 @@ struct XrnsVoice {
     releasing: bool,
     instr: usize,
     pos: f64,
+    base_step: f64,
     step: f64,
     vol: f32,
     env: f32,
     attack_env: f32,
+    fx: Option<(u8, u8)>,
+    vibrato_phase: f32,
+    last_retrig_slot: usize,
 }
 
 impl XrnsVoice {
@@ -165,10 +196,14 @@ impl XrnsVoice {
             releasing: false,
             instr: 0,
             pos: 0.0,
+            base_step: 1.0,
             step: 1.0,
             vol: 1.0,
             env: 1.0,
             attack_env: 0.0,
+            fx: None,
+            vibrato_phase: 0.0,
+            last_retrig_slot: 0,
         }
     }
 }
@@ -270,6 +305,17 @@ impl XrnsPlayer {
                         cell.note = note;
                         cell.instrument = instrument;
                         cell.volume = if note.is_some() { Some(1.0) } else { None };
+                    }
+                }
+            }
+            XrnsCommand::SetCellFx {
+                timeline_idx,
+                ch,
+                fx,
+            } => {
+                if let Some(line) = self.song.timeline.get_mut(timeline_idx) {
+                    if let Some(cell) = line.cells.get_mut(ch) {
+                        cell.fx = fx;
                     }
                 }
             }
@@ -425,18 +471,26 @@ impl XrnsPlayer {
                         .unwrap_or(voice.instr);
                     if let Some(Some(smp)) = self.song.samples.get(instr_idx) {
                         let ratio = 2.0_f64.powf((note as f64 - smp.base_note as f64) / 12.0);
+                        let st = ratio * (smp.sample_rate as f64 / self.sample_rate as f64);
                         voice.active = true;
                         voice.releasing = false;
                         voice.instr = instr_idx;
                         voice.pos = 0.0;
-                        voice.step = ratio * (smp.sample_rate as f64 / self.sample_rate as f64);
+                        voice.base_step = st;
+                        voice.step = st;
                         voice.vol = cell.volume.unwrap_or(1.0) * smp.volume;
                         voice.env = 1.0;
                         voice.attack_env = 0.0;
+                        voice.vibrato_phase = 0.0;
                     }
                 }
             } else if let Some(vol) = cell.volume {
                 voice.vol = vol;
+            }
+            voice.fx = cell.fx;
+            voice.last_retrig_slot = 0;
+            if let Some((0xC, param)) = cell.fx {
+                voice.vol = (param.min(64) as f32 / 64.0).clamp(0.0, 1.0);
             }
         }
     }
@@ -470,12 +524,58 @@ impl XrnsPlayer {
         let attack_step = 1.0 / (0.002 * self.sample_rate).max(1.0);
 
         let wp = self.wave_pos;
+        let line_frac = (self.sample_counter / self.samples_per_line.max(1.0)).clamp(0.0, 1.0);
         for ch_w in &mut self.channel_waves {
             ch_w[wp] = 0.0;
         }
         for (ch, voice) in self.voices.iter_mut().enumerate() {
             if !voice.active {
                 continue;
+            }
+            // Apply live per-row Tracker FX (0xy Arp, 1xx Slide Up, 2xx Slide Down, 4xy Vibrato, Axy Vol Slide, E0x Retrig)
+            voice.step = voice.base_step;
+            if let Some((cmd, param)) = voice.fx {
+                match cmd {
+                    0x0 if param != 0 => {
+                        let slot = ((line_frac * 6.0) as usize) % 3;
+                        let semi = match slot {
+                            1 => (param >> 4) as f64,
+                            2 => (param & 0x0F) as f64,
+                            _ => 0.0,
+                        };
+                        voice.step = voice.base_step * 2.0_f64.powf(semi / 12.0);
+                    }
+                    0x1 if param != 0 => {
+                        voice.base_step = (voice.base_step * 2.0_f64.powf(param as f64 * 0.000018)).min(16.0);
+                        voice.step = voice.base_step;
+                    }
+                    0x2 if param != 0 => {
+                        voice.base_step = (voice.base_step * 2.0_f64.powf(-(param as f64) * 0.000018)).max(0.04);
+                        voice.step = voice.base_step;
+                    }
+                    0x4 => {
+                        let spd = ((param >> 4).max(1)) as f32;
+                        let dep = ((param & 0x0F).max(1)) as f32;
+                        voice.vibrato_phase += spd * 0.00028;
+                        let semi = (voice.vibrato_phase * std::f32::consts::TAU).sin() * dep * 0.075;
+                        voice.step = voice.base_step * 2.0_f64.powf(semi as f64 / 12.0);
+                    }
+                    0xA => {
+                        let up = (param >> 4) as f32;
+                        let dn = (param & 0x0F) as f32;
+                        voice.vol = (voice.vol + (up - dn) * 0.000025).clamp(0.0, 1.5);
+                    }
+                    0xE => {
+                        let div = ((param & 0x0F) as usize).clamp(2, 6);
+                        let slot = (line_frac * div as f64) as usize;
+                        if slot > voice.last_retrig_slot {
+                            voice.last_retrig_slot = slot;
+                            voice.pos = 0.0;
+                            voice.attack_env = 0.0;
+                        }
+                    }
+                    _ => {}
+                }
             }
             let Some(Some(smp)) = self.song.samples.get(voice.instr) else {
                 voice.active = false;
@@ -742,6 +842,7 @@ pub fn load_xrns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
                                     note: note_val,
                                     instrument: inst_val,
                                     volume: vol_val,
+                                    fx: None,
                                     display: format!("{disp_note} {disp_inst} {disp_vol}"),
                                 };
                             }

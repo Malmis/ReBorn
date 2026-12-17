@@ -467,6 +467,7 @@ pub fn import_midi_to_xrns(
                     note: Some(-1),
                     instrument: None,
                     volume: None,
+                    fx: None,
                     display: "OFF .. ..".to_string(),
                 };
                 view_rows[row].cells[col] = "OFF .. ..".to_string();
@@ -489,6 +490,7 @@ pub fn import_midi_to_xrns(
                 note: Some(note),
                 instrument: Some(inst),
                 volume: Some(vol),
+                fx: None,
                 display: disp.clone(),
             };
             view_rows[row].cells[col] = disp;

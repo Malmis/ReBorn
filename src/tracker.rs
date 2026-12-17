@@ -593,15 +593,13 @@ impl TrackerController {
         note: Option<i32>,
         instr: Option<usize>,
     ) {
-        let disp = match note {
-            None => "--- .. ..".to_string(),
-            Some(n) if n < 0 => "OFF .. ..".to_string(),
-            Some(n) => format!(
-                "{} {:02X} 7F",
-                crate::xrns::format_xrns_note_str(n),
-                instr.unwrap_or(0)
-            ),
-        };
+        let existing_fx = self
+            .xrns_song
+            .as_ref()
+            .and_then(|s| s.timeline.get(timeline_idx))
+            .and_then(|l| l.cells.get(ch))
+            .and_then(|c| c.fx);
+        let disp = crate::xrns::format_xrns_cell_display(note, instr, existing_fx);
         if let Some(info) = self.info.as_mut() {
             if let Some(row) = info.rows.get_mut(timeline_idx) {
                 if let Some(c) = row.cells.get_mut(ch) {
@@ -625,6 +623,40 @@ impl TrackerController {
                 ch,
                 note,
                 instrument: instr,
+            });
+        }
+    }
+
+    /// Set or clear a real-time Tracker FX command `(cmd 0x0..0xF, param 0x00..0xFF)` at `(timeline_idx, ch)`.
+    pub fn xrns_set_cell_fx(
+        &mut self,
+        timeline_idx: usize,
+        ch: usize,
+        fx: Option<(u8, u8)>,
+    ) {
+        let mut new_disp = None;
+        if let Some(song) = self.xrns_song.as_mut() {
+            if let Some(line) = song.timeline.get_mut(timeline_idx) {
+                if let Some(cell) = line.cells.get_mut(ch) {
+                    cell.fx = fx;
+                    let d = crate::xrns::format_xrns_cell_display(cell.note, cell.instrument, fx);
+                    cell.display = d.clone();
+                    new_disp = Some(d);
+                }
+            }
+        }
+        if let (Some(d), Some(info)) = (new_disp, self.info.as_mut()) {
+            if let Some(row) = info.rows.get_mut(timeline_idx) {
+                if let Some(c) = row.cells.get_mut(ch) {
+                    *c = d;
+                }
+            }
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::SetCellFx {
+                timeline_idx,
+                ch,
+                fx,
             });
         }
     }
@@ -1045,6 +1077,7 @@ impl TrackerController {
                                         note: Some(midi),
                                         instrument: Some(*instrument),
                                         volume: Some(1.0),
+                                        fx: None,
                                         display: disp.clone(),
                                     };
                                     disp_cells[ch] = disp;
@@ -1054,6 +1087,7 @@ impl TrackerController {
                                         note: Some(-1),
                                         instrument: None,
                                         volume: None,
+                                        fx: None,
                                         display: "OFF .. ..".to_string(),
                                     };
                                     disp_cells[ch] = "OFF .. ..".to_string();

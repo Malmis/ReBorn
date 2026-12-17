@@ -692,6 +692,7 @@ pub fn transcribe_sid_to_xrns(
                     note: Some(adj),
                     instrument: Some(inst),
                     volume: Some(0.95),
+                    fx: None,
                     display: disp.clone(),
                 });
                 row_strs.push(disp);
@@ -701,6 +702,7 @@ pub fn transcribe_sid_to_xrns(
                     note: Some(-1),
                     instrument: None,
                     volume: None,
+                    fx: None,
                     display: disp.clone(),
                 });
                 row_strs.push(disp);
