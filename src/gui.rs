@@ -3419,40 +3419,22 @@ impl RebornApp {
                                                     }
                                                 }
                                             });
-                                            // Per-channel Volume & Pan controls (drag to adjust, right-click to reset)
+                                            // Per-channel rotary arc knobs: VOL & PAN (drag up/down, double-click to reset)
+                                            ui.add_space(2.0);
                                             ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 2.0;
-                                                let mut vol_pct = (ch_vol * 100.0).round() as i32;
-                                                let v_resp = ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut vol_pct)
-                                                            .range(0..=200)
-                                                            .speed(1.0)
-                                                            .prefix("V")
-                                                            .suffix("%"),
-                                                    )
-                                                    .on_hover_text("Kanalvolym (dra upp/ner, högerklick = 100%)");
-                                                if v_resp.changed() {
-                                                    xrns_vol_change = Some((ch, vol_pct as f32 / 100.0));
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let knob_col = if target == crate::xrns::ChannelTarget::Sample {
+                                                    ACC_CYAN
+                                                } else {
+                                                    target_col
+                                                };
+                                                let mut v = ch_vol;
+                                                if arc_knob(ui, &mut v, 0.0..=2.0, 1.0, "VOL", knob_col, 22.0, false).changed() {
+                                                    xrns_vol_change = Some((ch, v));
                                                 }
-                                                if v_resp.secondary_clicked() {
-                                                    xrns_vol_change = Some((ch, 1.0));
-                                                }
-
-                                                let mut pan_i = (ch_pan * 100.0).round() as i32;
-                                                let p_resp = ui
-                                                    .add(
-                                                        egui::DragValue::new(&mut pan_i)
-                                                            .range(-100..=100)
-                                                            .speed(1.5)
-                                                            .prefix("P"),
-                                                    )
-                                                    .on_hover_text("Panorering (-100 Vänster .. 0 Center .. +100 Höger, högerklick = 0)");
-                                                if p_resp.changed() {
-                                                    xrns_pan_change = Some((ch, pan_i as f32 / 100.0));
-                                                }
-                                                if p_resp.secondary_clicked() {
-                                                    xrns_pan_change = Some((ch, 0.0));
+                                                let mut p = ch_pan;
+                                                if arc_knob(ui, &mut p, -1.0..=1.0, 0.0, "PAN", ACC_303_B, 22.0, false).changed() {
+                                                    xrns_pan_change = Some((ch, p));
                                                 }
                                             });
                                         });
