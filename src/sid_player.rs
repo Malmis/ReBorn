@@ -737,6 +737,9 @@ pub fn transcribe_sid_to_xrns(
         samples,
         timeline,
         channel_muted: vec![false; num_tracks],
+        channel_solo: vec![false; num_tracks],
+        channel_volume: vec![1.0; num_tracks],
+        channel_pan: vec![0.0; num_tracks],
         channel_override_instr: vec![None; num_tracks],
         channel_targets: vec![ChannelTarget::Sample; num_tracks],
     };

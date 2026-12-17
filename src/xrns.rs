@@ -129,6 +129,9 @@ pub struct XrnsSong {
     pub samples: Vec<Option<XrnsSample>>,
     pub timeline: Vec<XrnsLine>,
     pub channel_muted: Vec<bool>,
+    pub channel_solo: Vec<bool>,
+    pub channel_volume: Vec<f32>,
+    pub channel_pan: Vec<f32>,
     pub channel_override_instr: Vec<Option<usize>>,
     pub channel_targets: Vec<ChannelTarget>,
 }
@@ -151,6 +154,17 @@ pub enum XrnsCommand {
     },
     ToggleMute {
         ch: usize,
+    },
+    ToggleSolo {
+        ch: usize,
+    },
+    SetChannelVolume {
+        ch: usize,
+        volume: f32,
+    },
+    SetChannelPan {
+        ch: usize,
+        pan: f32,
     },
     SetChannelSample {
         ch: usize,
@@ -339,6 +353,21 @@ impl XrnsPlayer {
                     }
                 }
             }
+            XrnsCommand::ToggleSolo { ch } => {
+                if let Some(s) = self.song.channel_solo.get_mut(ch) {
+                    *s = !*s;
+                }
+            }
+            XrnsCommand::SetChannelVolume { ch, volume } => {
+                if let Some(v) = self.song.channel_volume.get_mut(ch) {
+                    *v = volume.clamp(0.0, 2.0);
+                }
+            }
+            XrnsCommand::SetChannelPan { ch, pan } => {
+                if let Some(p) = self.song.channel_pan.get_mut(ch) {
+                    *p = pan.clamp(-1.0, 1.0);
+                }
+            }
             XrnsCommand::SetChannelSample { ch, sample } => {
                 let new_idx = self.song.samples.len();
                 self.song.samples.push(Some(sample));
@@ -398,6 +427,9 @@ impl XrnsPlayer {
                 if self.song.num_tracks < 16 {
                     self.song.num_tracks += 1;
                     self.song.channel_muted.push(false);
+                    self.song.channel_solo.push(false);
+                    self.song.channel_volume.push(1.0);
+                    self.song.channel_pan.push(0.0);
                     self.song.channel_override_instr.push(None);
                     self.song.channel_targets.push(ChannelTarget::Sample);
                     self.voices.push(XrnsVoice::new());
@@ -410,6 +442,9 @@ impl XrnsPlayer {
                 if self.song.num_tracks > 1 {
                     self.song.num_tracks -= 1;
                     self.song.channel_muted.pop();
+                    self.song.channel_solo.pop();
+                    self.song.channel_volume.pop();
+                    self.song.channel_pan.pop();
                     self.song.channel_override_instr.pop();
                     self.song.channel_targets.pop();
                     self.voices.pop();
@@ -525,6 +560,7 @@ impl XrnsPlayer {
 
         let wp = self.wave_pos;
         let line_frac = (self.sample_counter / self.samples_per_line.max(1.0)).clamp(0.0, 1.0);
+        let any_solo = self.song.channel_solo.iter().any(|&s| s);
         for ch_w in &mut self.channel_waves {
             ch_w[wp] = 0.0;
         }
@@ -532,6 +568,9 @@ impl XrnsPlayer {
             if !voice.active {
                 continue;
             }
+            let muted = self.song.channel_muted.get(ch).copied().unwrap_or(false);
+            let solo = self.song.channel_solo.get(ch).copied().unwrap_or(false);
+            let audible = if any_solo { solo && !muted } else { !muted };
             // Apply live per-row Tracker FX (0xy Arp, 1xx Slide Up, 2xx Slide Down, 4xy Vibrato, Axy Vol Slide, E0x Retrig)
             voice.step = voice.base_step;
             if let Some((cmd, param)) = voice.fx {
@@ -626,9 +665,18 @@ impl XrnsPlayer {
                 }
             }
 
-            let g = voice.vol * voice.env * voice.attack_env * 0.48;
-            let ch_l = l * g;
-            let ch_r = r * g;
+            let ch_vol = self.song.channel_volume.get(ch).copied().unwrap_or(1.0);
+            let ch_pan = self.song.channel_pan.get(ch).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+            let pan_l = 1.0 - ch_pan.max(0.0);
+            let pan_r = 1.0 + ch_pan.min(0.0);
+
+            let g = if audible {
+                voice.vol * voice.env * voice.attack_env * 0.48 * ch_vol
+            } else {
+                0.0
+            };
+            let ch_l = l * g * pan_l;
+            let ch_r = r * g * pan_r;
             if ch < 16 {
                 self.channel_waves[ch][wp] = ((ch_l + ch_r) * 0.9).clamp(-1.0, 1.0);
             }
@@ -910,6 +958,9 @@ pub fn load_xrns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
         samples,
         timeline,
         channel_muted: vec![false; num_tracks],
+        channel_solo: vec![false; num_tracks],
+        channel_volume: vec![1.0; num_tracks],
+        channel_pan: vec![0.0; num_tracks],
         channel_override_instr: vec![None; num_tracks],
         channel_targets: vec![ChannelTarget::Sample; num_tracks],
     };
@@ -1246,6 +1297,9 @@ pub fn new_blank_xrns(bpm: f32, lpb: usize) -> (XrnsSong, TrackerInfo) {
         samples,
         timeline,
         channel_muted: vec![false; num_tracks],
+        channel_solo: vec![false; num_tracks],
+        channel_volume: vec![1.0; num_tracks],
+        channel_pan: vec![0.0; num_tracks],
         channel_override_instr: vec![None; num_tracks],
         channel_targets: vec![ChannelTarget::Sample; num_tracks],
     };

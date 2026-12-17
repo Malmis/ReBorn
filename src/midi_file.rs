@@ -512,6 +512,9 @@ pub fn import_midi_to_xrns(
         samples,
         timeline,
         channel_muted: vec![false; num_ch],
+        channel_solo: vec![false; num_ch],
+        channel_volume: vec![1.0; num_ch],
+        channel_pan: vec![0.0; num_ch],
         channel_override_instr: vec![None; num_ch],
         channel_targets: vec![crate::xrns::ChannelTarget::Sample; num_ch],
     };

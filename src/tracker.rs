@@ -106,6 +106,9 @@ pub struct TrackerController {
     pub loaded_sid_tune: Option<crate::sid_player::SidTune>,
     pub loaded_xmrs_bytes: Option<Vec<u8>>,
     pub xrns_channel_muted: Vec<bool>,
+    pub xrns_channel_solo: Vec<bool>,
+    pub xrns_channel_vol: Vec<f32>,
+    pub xrns_channel_pan: Vec<f32>,
     pub xrns_channel_custom: Vec<Option<String>>,
     pub xrns_channel_targets: Vec<crate::xrns::ChannelTarget>,
     stop_signal: Option<Arc<AtomicBool>>,
@@ -122,6 +125,9 @@ impl TrackerController {
             loaded_sid_tune: None,
             loaded_xmrs_bytes: None,
             xrns_channel_muted: Vec::new(),
+            xrns_channel_solo: Vec::new(),
+            xrns_channel_vol: Vec::new(),
+            xrns_channel_pan: Vec::new(),
             xrns_channel_custom: Vec::new(),
             xrns_channel_targets: Vec::new(),
             stop_signal: None,
@@ -482,6 +488,9 @@ impl TrackerController {
         self.loaded_xmrs_bytes = None;
         self.info = Some(info);
         self.xrns_channel_muted = vec![false; num_ch];
+        self.xrns_channel_solo = vec![false; num_ch];
+        self.xrns_channel_vol = vec![1.0; num_ch];
+        self.xrns_channel_pan = vec![0.0; num_ch];
         self.xrns_channel_custom = vec![None; num_ch];
         self.xrns_channel_targets = song.channel_targets.clone();
         if self.xrns_channel_targets.len() < num_ch {
@@ -729,6 +738,50 @@ impl TrackerController {
         }
     }
 
+    pub fn xrns_toggle_solo(&mut self, ch: usize) {
+        if let Some(s) = self.xrns_channel_solo.get_mut(ch) {
+            *s = !*s;
+        }
+        if let Some(song) = self.xrns_song.as_mut() {
+            if let Some(s) = song.channel_solo.get_mut(ch) {
+                *s = !*s;
+            }
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::ToggleSolo { ch });
+        }
+    }
+
+    pub fn xrns_set_channel_volume(&mut self, ch: usize, volume: f32) {
+        let v = volume.clamp(0.0, 2.0);
+        if let Some(slot) = self.xrns_channel_vol.get_mut(ch) {
+            *slot = v;
+        }
+        if let Some(song) = self.xrns_song.as_mut() {
+            if let Some(slot) = song.channel_volume.get_mut(ch) {
+                *slot = v;
+            }
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::SetChannelVolume { ch, volume: v });
+        }
+    }
+
+    pub fn xrns_set_channel_pan(&mut self, ch: usize, pan: f32) {
+        let p = pan.clamp(-1.0, 1.0);
+        if let Some(slot) = self.xrns_channel_pan.get_mut(ch) {
+            *slot = p;
+        }
+        if let Some(song) = self.xrns_song.as_mut() {
+            if let Some(slot) = song.channel_pan.get_mut(ch) {
+                *slot = p;
+            }
+        }
+        if let Ok(mut cmds) = self.shared.xrns_commands.lock() {
+            cmds.push(crate::xrns::XrnsCommand::SetChannelPan { ch, pan: p });
+        }
+    }
+
     pub fn xrns_set_channel_sample(&mut self, ch: usize, path: &Path) -> Result<String, String> {
         let (name, sample) = crate::xrns::load_custom_xrns_sample(path)?;
         if ch < self.xrns_channel_custom.len() {
@@ -931,12 +984,18 @@ impl TrackerController {
         }
         song.num_tracks += 1;
         song.channel_muted.push(false);
+        song.channel_solo.push(false);
+        song.channel_volume.push(1.0);
+        song.channel_pan.push(0.0);
         song.channel_override_instr.push(None);
         song.channel_targets.push(crate::xrns::ChannelTarget::Sample);
         for line in &mut song.timeline {
             line.cells.push(crate::xrns::XrnsCell::default());
         }
         self.xrns_channel_muted.push(false);
+        self.xrns_channel_solo.push(false);
+        self.xrns_channel_vol.push(1.0);
+        self.xrns_channel_pan.push(0.0);
         self.xrns_channel_custom.push(None);
         self.xrns_channel_targets.push(crate::xrns::ChannelTarget::Sample);
         if let Some(info) = self.info.as_mut() {
@@ -959,12 +1018,18 @@ impl TrackerController {
         }
         song.num_tracks -= 1;
         song.channel_muted.pop();
+        song.channel_solo.pop();
+        song.channel_volume.pop();
+        song.channel_pan.pop();
         song.channel_override_instr.pop();
         song.channel_targets.pop();
         for line in &mut song.timeline {
             line.cells.pop();
         }
         self.xrns_channel_muted.pop();
+        self.xrns_channel_solo.pop();
+        self.xrns_channel_vol.pop();
+        self.xrns_channel_pan.pop();
         self.xrns_channel_custom.pop();
         self.xrns_channel_targets.pop();
         if let Some(info) = self.info.as_mut() {
@@ -1137,6 +1202,9 @@ impl TrackerController {
             samples,
             timeline,
             channel_muted: vec![false; num_ch],
+            channel_solo: vec![false; num_ch],
+            channel_volume: vec![1.0; num_ch],
+            channel_pan: vec![0.0; num_ch],
             channel_override_instr: vec![None; num_ch],
             channel_targets: vec![crate::xrns::ChannelTarget::Sample; num_ch],
         };

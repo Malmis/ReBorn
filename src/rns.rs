@@ -49,22 +49,21 @@ fn parse_chunks(bytes: &[u8]) -> HashMap<String, &[u8]> {
 fn build_vsti_fallback_sample(variant: usize) -> XrnsSample {
     let sr = 44_100.0_f32;
     let c4 = 261.6256_f32;
-    let period = (sr / c4).round() as usize;
-    let cycles = 32usize;
-    let len = period * cycles;
+    // Punchy 0.45s decaying FM7-style bass/synth tone (instead of an endless flat drone)
+    let len = (sr * 0.45) as usize;
     let mut data = Vec::with_capacity(len);
     for i in 0..len {
         let t = i as f32 / sr;
-        let ph = (i % period) as f32 / period as f32;
+        let env = (-t * if variant % 2 == 0 { 6.5 } else { 3.2 }).exp();
+        let mod_env = (-t * 14.0).exp();
         let s = if variant % 2 == 0 {
-            // Warm FM electric-bass / FM7-style harmonic tone
-            let mod_sig = (TAU * c4 * 2.0 * t).sin() * 1.4;
-            (TAU * c4 * t + mod_sig).sin() * 0.68
+            // Punchy FM7 bass pluck
+            let mod_sig = (TAU * c4 * 2.0 * t).sin() * (0.4 + 2.6 * mod_env);
+            (TAU * c4 * t + mod_sig).sin() * 0.85 * env
         } else {
-            // Bright detuned synth pad/lead
-            let saw = (2.0 * ph - 1.0) * 0.45;
-            let tri = (1.0 - 4.0 * (ph - 0.5).abs()) * 0.45;
-            saw + tri
+            // Bright FM7 synth lead/pad
+            let mod_sig = (TAU * c4 * 3.0 * t).sin() * (0.3 + 1.8 * mod_env);
+            (TAU * c4 * t + mod_sig).sin() * 0.78 * env
         };
         data.push(s);
     }
@@ -73,9 +72,9 @@ fn build_vsti_fallback_sample(variant: usize) -> XrnsSample {
         channels: 1,
         sample_rate: sr,
         base_note: 48.0, // C-4
-        volume: 0.72,
-        loop_start: Some(0),
-        loop_end: Some(len),
+        volume: 1.45,
+        loop_start: None,
+        loop_end: None,
     }
 }
 
@@ -254,8 +253,9 @@ pub fn load_rns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
                     let cmd = pat_data[p];
                     let param = pat_data[p + 1];
                     p += 2;
-                    if t < vis_tracks && fc == 0 && (cmd != 0 || param != 0) {
-                        grid[row][t].fx = Some((cmd & 0x0F, param));
+                    // Only map standard ProTracker/Renoise numeric FX commands (0x00..0x0F), avoiding accidental volume drops
+                    if t < vis_tracks && fc == 0 && cmd <= 0x0F && (cmd != 0 || param != 0) && cmd != 0x0C {
+                        grid[row][t].fx = Some((cmd, param));
                     }
                 }
             }
@@ -317,15 +317,35 @@ pub fn load_rns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
                         smp_cursor += byte_len;
 
                         if s_idx == 0 {
-                            let mut pcm = Vec::with_capacity(frames * channels);
+                            let mut planar = Vec::with_capacity(frames * channels);
                             if bits == 16 {
                                 for c in raw.chunks_exact(2) {
                                     let v = i16::from_le_bytes([c[0], c[1]]);
-                                    pcm.push(v as f32 / 32768.0);
+                                    planar.push(v as f32 / 32768.0);
                                 }
                             } else {
                                 for &b in raw {
-                                    pcm.push((b as i8) as f32 / 128.0);
+                                    planar.push((b as i8) as f32 / 128.0);
+                                }
+                            }
+                            // Renoise 1.x stores stereo SampleData in PLANAR layout:
+                            // L[0..frames] followed by R[0..frames]. Interleave for XrnsPlayer!
+                            let mut pcm = if channels == 2 && planar.len() >= frames * 2 {
+                                let mut inter = Vec::with_capacity(frames * 2);
+                                for i in 0..frames {
+                                    inter.push(planar[i]);
+                                    inter.push(planar[frames + i]);
+                                }
+                                inter
+                            } else {
+                                planar
+                            };
+                            // Gently normalize quiet samples so .rns plays at full punchy volume
+                            let peak = pcm.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+                            if peak > 0.005 && peak < 0.75 {
+                                let boost = (0.88 / peak).min(4.0);
+                                for x in &mut pcm {
+                                    *x *= boost;
                                 }
                             }
                             first_sample = Some(XrnsSample {
@@ -333,7 +353,7 @@ pub fn load_rns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
                                 channels,
                                 sample_rate: song_sr,
                                 base_note: if base_note > 0.0 { base_note } else { 48.0 },
-                                volume: vol,
+                                volume: (vol * 1.85).clamp(0.5, 2.2),
                                 loop_start: None,
                                 loop_end: None,
                             });
@@ -414,6 +434,9 @@ pub fn load_rns(path: &Path) -> Result<(XrnsSong, TrackerInfo), String> {
         samples,
         timeline,
         channel_muted: vec![false; vis_tracks],
+        channel_solo: vec![false; vis_tracks],
+        channel_volume: vec![1.0; vis_tracks],
+        channel_pan: vec![0.0; vis_tracks],
         channel_override_instr: vec![None; vis_tracks],
         channel_targets: vec![ChannelTarget::Sample; vis_tracks],
     };

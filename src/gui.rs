@@ -2983,6 +2983,9 @@ impl RebornApp {
         let mut xrns_remove_smp_ch: Option<usize> = None;
         let mut xrns_clear_ch: Option<usize> = None;
         let mut xrns_mute_ch: Option<usize> = None;
+        let mut xrns_solo_ch: Option<usize> = None;
+        let mut xrns_vol_change: Option<(usize, f32)> = None;
+        let mut xrns_pan_change: Option<(usize, f32)> = None;
         let mut xrns_target_change: Option<(usize, crate::xrns::ChannelTarget)> = None;
 
         if !is_xrns && self.tracker.loaded_xmrs_bytes.is_some() {
@@ -3263,6 +3266,9 @@ impl RebornApp {
                         for ch in 0..vis_ch {
                             if is_xrns {
                                 let muted = self.tracker.xrns_channel_muted.get(ch).copied().unwrap_or(false);
+                                let solo = self.tracker.xrns_channel_solo.get(ch).copied().unwrap_or(false);
+                                let ch_vol = self.tracker.xrns_channel_vol.get(ch).copied().unwrap_or(1.0);
+                                let ch_pan = self.tracker.xrns_channel_pan.get(ch).copied().unwrap_or(0.0);
                                 let custom_name = self.tracker.xrns_channel_custom.get(ch).and_then(|o| o.as_deref());
                                 let target = self
                                     .tracker
@@ -3331,9 +3337,25 @@ impl RebornApp {
                                                             .fill(if muted { ACC_RED } else { BTN_DARK })
                                                             .small(),
                                                     )
+                                                    .on_hover_text("Mute kanal")
                                                     .clicked()
                                                 {
                                                     xrns_mute_ch = Some(ch);
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new("S")
+                                                                .size(8.5)
+                                                                .color(if solo { INK_DARK } else { Color32::WHITE }),
+                                                        )
+                                                        .fill(if solo { ACC_303_B } else { BTN_DARK })
+                                                        .small(),
+                                                    )
+                                                    .on_hover_text("Solo kanal")
+                                                    .clicked()
+                                                {
+                                                    xrns_solo_ch = Some(ch);
                                                 }
                                                 if ui.small_button("C").on_hover_text("Rensa kanal").clicked() {
                                                     xrns_clear_ch = Some(ch);
@@ -3395,6 +3417,42 @@ impl RebornApp {
                                                             xrns_remove_smp_ch = Some(ch);
                                                         }
                                                     }
+                                                }
+                                            });
+                                            // Per-channel Volume & Pan controls (drag to adjust, right-click to reset)
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                let mut vol_pct = (ch_vol * 100.0).round() as i32;
+                                                let v_resp = ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut vol_pct)
+                                                            .range(0..=200)
+                                                            .speed(1.0)
+                                                            .prefix("V")
+                                                            .suffix("%"),
+                                                    )
+                                                    .on_hover_text("Kanalvolym (dra upp/ner, högerklick = 100%)");
+                                                if v_resp.changed() {
+                                                    xrns_vol_change = Some((ch, vol_pct as f32 / 100.0));
+                                                }
+                                                if v_resp.secondary_clicked() {
+                                                    xrns_vol_change = Some((ch, 1.0));
+                                                }
+
+                                                let mut pan_i = (ch_pan * 100.0).round() as i32;
+                                                let p_resp = ui
+                                                    .add(
+                                                        egui::DragValue::new(&mut pan_i)
+                                                            .range(-100..=100)
+                                                            .speed(1.5)
+                                                            .prefix("P"),
+                                                    )
+                                                    .on_hover_text("Panorering (-100 Vänster .. 0 Center .. +100 Höger, högerklick = 0)");
+                                                if p_resp.changed() {
+                                                    xrns_pan_change = Some((ch, pan_i as f32 / 100.0));
+                                                }
+                                                if p_resp.secondary_clicked() {
+                                                    xrns_pan_change = Some((ch, 0.0));
                                                 }
                                             });
                                         });
@@ -3499,6 +3557,15 @@ impl RebornApp {
         }
         if let Some(ch) = xrns_mute_ch {
             self.tracker.xrns_toggle_mute(ch);
+        }
+        if let Some(ch) = xrns_solo_ch {
+            self.tracker.xrns_toggle_solo(ch);
+        }
+        if let Some((ch, v)) = xrns_vol_change {
+            self.tracker.xrns_set_channel_volume(ch, v);
+        }
+        if let Some((ch, p)) = xrns_pan_change {
+            self.tracker.xrns_set_channel_pan(ch, p);
         }
         if let Some(ch) = xrns_clear_ch {
             self.tracker.xrns_clear_channel(ch);
