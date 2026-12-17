@@ -172,6 +172,17 @@ impl TrackerController {
         if ext == "xrns" {
             return self.load_xrns_file(path, sample_rate);
         }
+        if ext == "rns" {
+            let (song, info) = crate::rns::load_rns(path)?;
+            let title = info.title.clone();
+            let num_ch = info.num_channels;
+            let num_inst = info.num_instruments;
+            let bpm = song.bpm;
+            self.start_xrns_session(song, info, sample_rate, true);
+            return Ok(format!(
+                "Öppnade Renoise 1.x .rns \"{title}\" ({num_ch} spår, {num_inst} instrument, {bpm:.0} BPM)"
+            ));
+        }
         if ext == "sid" {
             return self.load_sid_file(path, sample_rate);
         }

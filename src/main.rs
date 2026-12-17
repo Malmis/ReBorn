@@ -6,6 +6,7 @@ mod knob;
 mod midi;
 mod midi_file;
 mod rbs;
+mod rns;
 mod sequencer;
 mod sid_player;
 mod tracker;

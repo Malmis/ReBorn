@@ -285,13 +285,13 @@ impl RebornApp {
             .add_filter(
                 "Alla låtformat",
                 &[
-                    "rbs", "reborn", "json", "flp", "mid", "midi", "xrns", "xm", "mod", "s3m",
-                    "it", "sid", "dw",
+                    "rbs", "reborn", "json", "flp", "mid", "midi", "rns", "xrns", "xm", "mod",
+                    "s3m", "it", "sid", "dw",
                 ],
             )
             .add_filter("FL Studio / Fruity Loops (.flp)", &["flp"])
             .add_filter("MIDI-filer (.mid)", &["mid", "midi"])
-            .add_filter("Renoise Song (.xrns)", &["xrns"])
+            .add_filter("Renoise Song (.rns, .xrns)", &["rns", "xrns"])
             .add_filter("Tracker-moduler (.xm/.mod/.s3m/.it)", &["xm", "mod", "s3m", "it", "sid", "dw"])
             .add_filter("ReBirth Song (.rbs)", &["rbs"])
             .add_filter("Reborn Song (.reborn)", &["reborn", "json"])
@@ -328,7 +328,7 @@ impl RebornApp {
                 }
                 return;
             }
-            if matches!(ext.as_str(), "xrns" | "xm" | "mod" | "s3m" | "it" | "sid" | "dw") {
+            if matches!(ext.as_str(), "rns" | "xrns" | "xm" | "mod" | "s3m" | "it" | "sid" | "dw") {
                 self.load_tracker_path(&path);
                 return;
             }
@@ -346,11 +346,12 @@ impl RebornApp {
 
     fn handle_open_tracker_module(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Öppna SID / Renoise / Tracker / MIDI (.sid / .xrns / .mid / .xm / .mod / .it)")
+            .set_title("Öppna Renoise / SID / Tracker / MIDI (.rns / .xrns / .sid / .mid / .xm / .mod / .it)")
             .add_filter(
-                "SID, Renoise, Tracker & MIDI",
-                &["sid", "xrns", "mid", "midi", "xm", "mod", "s3m", "it", "dw"],
+                "Renoise, SID, Tracker & MIDI",
+                &["rns", "xrns", "sid", "mid", "midi", "xm", "mod", "s3m", "it", "dw"],
             )
+            .add_filter("Renoise Song (.rns, .xrns)", &["rns", "xrns"])
             .add_filter("Commodore 64 SID (.sid)", &["sid"])
             .add_filter("MIDI-filer (.mid)", &["mid", "midi"])
             .pick_file()
@@ -2642,7 +2643,7 @@ impl RebornApp {
     // ========================================================================
     fn draw_modules_tab(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Öppna .sid / .xrns / .mid / .xm / .mod").clicked() {
+            if ui.button("Öppna .rns / .xrns / .sid / .mid / .xm / .mod").clicked() {
                 self.handle_open_tracker_module();
             }
             if ui.button("Ny Renoise-låt").clicked() {
