@@ -12,7 +12,7 @@ En native desktop-synthesizer, trummaskin och tracker i **Rust**, inspirerad av 
   - Digitala displayer för **SHUFFLE**, **TEMPO**, **POSITION**, `PATTERN`/`SONG`-väljare, `PLAY`/`STOP`/`REC`, `LINK`/`INDEP` samt `FILE`- och `MIDI`-menyer med grön MIDI-LED.
 - **Huvudpanel med 4 flikar**:
   - **`EDIT`**: Rymlig redigerare för den valda maskinen med stora bågrattar + 5×16-matris (Note, Up, Down, Accent, Slide) för syntar eller 8 rattar + 9×16-matris för trummaskiner.
-  - **`TRACKER`**: Färgkodad 4-kanals tracker med färgpunkter för 808/909, QWERTY- och MIDI-keyboardinmatning samt egen WAV/FLAC-sampler per kanal.
+  - **`TRACKER`**: Färgkodad 4-kanals tracker med färgpunkter för 808/909, QWERTY- och MIDI-keyboardinmatning samt egen **`.wav` / `.flac` / `.xi` (FastTracker II)**-sampler per kanal.
   - **`SONG`**: 4-spårs horisontellt arrangemangsnät med klickbara färgkodade pattern-block per takt.
   - **`MODULES`**: Inbyggd **Renoise (`.xrns`)**-editor, **Commodore 64 `.sid` (PSID/RSID)**-spelare (äkta `mos6510` CPU + `mos6581` SID-chip med subtunes och live 3-rösters monitor) samt modulspelare för `.mid`, `.xm`, `.mod`, `.s3m`, `.it` och `.dw`. Varje kanal (`CH01–CH16`) kan även **kopplas direkt till ReBorn-modulerna (`303 A`, `303 B`, `808`, `909`)** (antingen per kanal via `SMP`/`303 A`/`303 B`/`808`/`909`-knappen eller med ett klick på **`Link -> ReBorn`**) så att dina synt- och trummoduler används som live-instrument i trackerlåten med alla rattar och effekter!
 - **PATTERNS-kolumn (mitten-höger)**: 4 staplade `A1–B4`-matriser för snabb växling, plus **`GENERATE`** (slumpgenerator för acid-bas & trumkomp), **`IMPORT MIDI`**, **`COPY`**, **`PASTE`** och **`CLEAR`**.

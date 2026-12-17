@@ -1001,12 +1001,35 @@ pub fn load_custom_xrns_sample(path: &Path) -> Result<(String, XrnsSample), Stri
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if lower == "xi" {
+        let xi = crate::dsp::sampler::decode_xi(&bytes)?;
+        let name = if xi.name.is_empty() {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("XI Instrument")
+                .to_string()
+        } else {
+            xi.name
+        };
+        return Ok((
+            name,
+            XrnsSample {
+                data: xi.data,
+                channels: 1,
+                sample_rate: xi.sample_rate,
+                base_note: 48.0, // C-4
+                volume: xi.volume,
+                loop_start: xi.loop_start,
+                loop_end: xi.loop_end,
+            },
+        ));
+    }
     let (data, channels, sample_rate) = if lower == "flac" {
         decode_flac(&bytes)?
     } else if lower == "wav" {
         decode_wav(&bytes)?
     } else {
-        return Err("Stöder .wav och .flac ljudfiler".to_string());
+        return Err("Stöder .wav, .flac och .xi (FastTracker II) instrument".to_string());
     };
     let name = path
         .file_stem()

@@ -438,8 +438,8 @@ impl RebornApp {
 
     fn handle_load_channel_sample(&mut self, ch: usize) {
         if let Some(path) = rfd::FileDialog::new()
-            .set_title(format!("Lägg till ljudfil (.wav / .flac) på CH0{}", ch + 1))
-            .add_filter("Ljudfiler (.wav, .flac)", &["wav", "flac"])
+            .set_title(format!("Lägg till ljud/instrument (.wav / .flac / .xi) på CH0{}", ch + 1))
+            .add_filter("Ljud & XI-instrument (.wav, .flac, .xi)", &["wav", "flac", "xi"])
             .pick_file()
         {
             match self.shared.samples.load_for_channel(ch, &path) {
@@ -1611,7 +1611,7 @@ impl RebornApp {
                             clear_smp = true;
                         }
                     }
-                    if ui.small_button("+ Ljud (.wav/.flac)").clicked() {
+                    if ui.small_button("+ Ljud (.wav/.flac/.xi)").clicked() {
                         load_smp = true;
                     }
 
@@ -1822,7 +1822,7 @@ impl RebornApp {
                             clear_smp = true;
                         }
                     }
-                    if ui.small_button("+ Ljud (.wav/.flac)").clicked() {
+                    if ui.small_button("+ Ljud (.wav/.flac/.xi)").clicked() {
                         load_smp = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2808,8 +2808,8 @@ impl RebornApp {
         }
         if let Some(ch) = xrns_load_ch {
             if let Some(path) = rfd::FileDialog::new()
-                .set_title(format!("Välj nytt ljud (.wav/.flac) för CH{:02}", ch + 1))
-                .add_filter("Ljudfiler (.wav, .flac)", &["wav", "flac"])
+                .set_title(format!("Välj nytt ljud/instrument (.wav/.flac/.xi) för CH{:02}", ch + 1))
+                .add_filter("Ljud & XI-instrument (.wav, .flac, .xi)", &["wav", "flac", "xi"])
                 .pick_file()
             {
                 match self.tracker.xrns_set_channel_sample(ch, &path) {
